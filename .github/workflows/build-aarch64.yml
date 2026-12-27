@@ -1,0 +1,79 @@
+# Compilation aarch64 d'un paquet Arrera sur une machine ARM native de GitHub.
+#
+# Lancé par le VPS (scripts/build-package.sh, compte builder), jamais par une pull
+# request. Ne signe rien : la clé GPG reste sur le VPS. Le VPS vérifie l'attestation
+# de provenance produite ici, puis compare le résultat à sa propre compilation x86_64
+# (même SRPM, mêmes sources, mêmes sous-paquets) avant de le passer à la signature.
+#
+# Les actions sont figées par l'empreinte de leur commit, pas par un tag.
+name: Compilation aarch64
+run-name: "aarch64 ${{ inputs.id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      id:
+        description: "Identifiant de compilation donné par le VPS"
+        required: true
+        type: string
+      package:
+        description: "Nom du paquet (packages/<nom>/meta.toml)"
+        required: true
+        type: string
+      fedora:
+        description: "Version de Fedora"
+        required: true
+        type: choice
+        options: ["44", "46"]
+      image:
+        description: "Image Fedora figée (registry.fedoraproject.org/fedora@sha256:...)"
+        required: true
+        type: string
+      commit:
+        description: "Commit source attendu (doit correspondre à meta.toml sur main)"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  aarch64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      id-token: write       # attestation de provenance (Sigstore)
+      attestations: write
+    steps:
+      - name: Récupération de depots
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Podman
+        run: command -v podman || { sudo apt-get update -q && sudo apt-get install -y -q podman; }
+
+      - name: Compilation (conteneur Fedora, sans réseau)
+        # Les entrées passent par l'environnement, jamais directement dans le script,
+        # et build-package.sh les valide avant usage.
+        env:
+          IN_ID: ${{ inputs.id }}
+          IN_PACKAGE: ${{ inputs.package }}
+          IN_FEDORA: ${{ inputs.fedora }}
+          IN_IMAGE: ${{ inputs.image }}
+          IN_COMMIT: ${{ inputs.commit }}
+          ARRERA_PODMAN: sudo podman
+        run: bash scripts/build-package.sh --ci "$IN_ID" "$IN_PACKAGE" "$IN_FEDORA" "$IN_IMAGE" "$IN_COMMIT"
+
+      - name: Attestation de provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: out/**/*.rpm
+
+      - name: Envoi des RPM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: rpms-${{ inputs.id }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
