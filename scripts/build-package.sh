@@ -13,9 +13,13 @@ ARRERA_STAGING="${ARRERA_STAGING:-/srv/arrera/staging}"
 ARRERA_LOGS="${ARRERA_LOGS:-/srv/arrera/logs}"
 ARRERA_CACHE="${ARRERA_CACHE:-/srv/arrera/cache}"
 VENDOR="arrera"
-MEM="${ARRERA_BUILD_MEM:-4g}"        # mémoire max d'un conteneur de compilation
+MEM="${ARRERA_BUILD_MEM:-4g}"        # mémoire max d'un conteneur de compilation (x86_64)
 TMPFS="${ARRERA_BUILD_TMPFS:-3g}"    # taille du tmpfs de compilation
 CPUS="${ARRERA_BUILD_CPUS:-4}"
+# aarch64 sous QEMU : chaque processus consomme plus de mémoire. Moins de tâches
+# parallèles et un peu plus de mémoire (blue-hub manquait de mémoire avec 4 Go et 6 tâches).
+MEM_ARM="${ARRERA_BUILD_MEM_ARM:-5g}"
+JOBS_ARM="${ARRERA_BUILD_JOBS_ARM:-2}"
 
 die() { echo "ERREUR : $*" >&2; exit 1; }
 
@@ -50,8 +54,10 @@ OUT="$ARRERA_STAGING/$ID"; LOG="$ARRERA_LOGS/$ID"
 WORK="$(mktemp -d "${HOME}/work.XXXXXX")"
 TAG="localhost/arrera-build-$ID"
 trap 'podman rm -f "a-$ID" >/dev/null 2>&1 || true; podman rmi -f "$TAG-x86_64" "$TAG-aarch64" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+# Pas de chmod sur $OUT/$LOG : builder n'est pas membre du groupe signer, et chmod
+# retirerait alors le bit setgid hérité du parent (groupe signer). umask 027 = mode 750.
+umask 027
 mkdir -p "$OUT" "$LOG" "$WORK/src" "$WORK/out"
-chmod 750 "$OUT" "$LOG"
 exec > >(tee -a "$LOG/build.log") 2>&1
 
 echo "== Compilation $ID"
@@ -101,23 +107,34 @@ prepare() {  # $1 = x86_64|aarch64
 # Étape 2 (sans réseau) : compilation dans un tmpfs, puis rpmlint.
 build() {  # $1 = x86_64|aarch64
     local arch="$1" parch; [[ $arch == x86_64 ]] && parch=amd64 || parch=arm64
-    local t0=$(date +%s)
-    echo "== [$arch] compilation (sans réseau)"
-    mkdir -p "$WORK/out/$arch"
-    podman run --rm --arch "$parch" --network=none --memory="$MEM" --cpus="$CPUS" \
+    local t0=$(date +%s) mem="$MEM" jobs=""
+    [[ $arch == aarch64 ]] && { mem="$MEM_ARM"; jobs="$JOBS_ARM"; }
+    echo "== [$arch] compilation (sans réseau, mémoire $mem)"
+    rm -rf "$WORK/out/$arch"; mkdir -p "$WORK/out/$arch"
+    # Pas de « set -e » implicite ici : la fonction est appelée dans un « if », où bash
+    # l'ignore. Chaque étape est donc vérifiée explicitement.
+    if ! podman run --rm --arch "$parch" --network=none --memory="$mem" --cpus="$CPUS" \
         --tmpfs "/build:rw,exec,size=$TMPFS" -v "$WORK/out:/out:Z" \
-        -e VENDOR="$VENDOR" -e ARCH="$arch" \
+        -e VENDOR="$VENDOR" -e ARCH="$arch" -e JOBS="$jobs" \
         "$TAG-$arch" bash -euo pipefail -c '
-        rpmbuild --rebuild --define "_topdir /build" --define "vendor $VENDOR" /out/*.src.rpm
+        extra=(); [[ "$JOBS" =~ ^[0-9]+$ ]] && extra=(--define "_smp_ncpus_max $JOBS")
+        rpmbuild --rebuild --define "_topdir /build" --define "vendor $VENDOR" "${extra[@]}" /out/*.src.rpm
         find /build/RPMS -name "*.rpm" -exec cp {} "/out/$ARCH/" \;
         rpmlint /out/*.src.rpm /out/$ARCH/*.rpm > "/out/rpmlint-$ARCH.log" 2>&1 || true
-    '
+    '; then
+        echo "   ÉCHEC $arch après $(( $(date +%s) - t0 )) s"
+        echo "$arch ECHEC $(( $(date +%s) - t0 ))" >> "$LOG/durees.txt"
+        return 1
+    fi
+    if ! compgen -G "$WORK/out/$arch/*.rpm" >/dev/null; then
+        echo "   ÉCHEC $arch : aucun RPM produit"; return 1
+    fi
     echo "   durée $arch : $(( $(date +%s) - t0 )) s"
     echo "$arch $(( $(date +%s) - t0 ))" >> "$LOG/durees.txt"
 }
 
 prepare x86_64
-build x86_64
+build x86_64 || die "échec x86_64 : voir $LOG/build.log"
 
 # Que des noarch ? Alors pas de compilation ARM.
 if ls "$WORK/out/x86_64/"*.rpm | grep -qv '\.noarch\.rpm$'; then
@@ -127,6 +144,8 @@ if ls "$WORK/out/x86_64/"*.rpm | grep -qv '\.noarch\.rpm$'; then
         build aarch64 || die "échec aarch64 (deux tentatives) : voir $LOG/build.log"
     fi
     rm -f "$WORK/out/aarch64/"*.noarch.rpm      # on garde les noarch de x86_64
+    compgen -G "$WORK/out/aarch64/*.aarch64.rpm" >/dev/null \
+        || die "aucun RPM aarch64 alors que le paquet est natif : publication refusée"
     NOARCH_ONLY=false
 else
     echo "== Uniquement des noarch : pas de compilation aarch64"

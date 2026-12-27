@@ -1,0 +1,10 @@
+# Blue Hub (natif, GTK 4 / libadwaita)
+
+[source]
+git    = "https://github.com/Arrera-Blue/blue-hub.git"
+commit = "24c41935cc917f46611bfa99813542cad39d46d9"   # 20/12/2026, version 2026.2.7-1
+spec   = "blue-hub.spec"
+mode   = "git-archive"
+
+[affichage]
+categorie = ""

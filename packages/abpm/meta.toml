@@ -1,0 +1,10 @@
+# Arrera Blue Package Manager (natif, libdnf5)
+
+[source]
+git    = "https://github.com/Arrera-Blue/Arrera-Blue-Package-Manager.git"
+commit = "99159671229e232e11361457594e5d03458156f8"   # 20/12/2026, version 2026.1.13-1
+spec   = "abpm.spec"
+mode   = "git-archive"
+
+[affichage]
+categorie = ""
