@@ -7,6 +7,12 @@
 #       GitHub Actions (workflow build-aarch64.yml), puis vérifié par le VPS.
 #   ARRERA_ARM=qemu build-package.sh <paquet> [version-fedora]
 #       Secours : aarch64 émulé par QEMU sur le VPS (lent, 16 à 23 fois plus).
+#   build-package.sh --local <archive.tar> <paquet> [version-fedora]
+#   build-package.sh --srpm <fichier.src.rpm> <paquet> [version-fedora]
+#       Compile un dossier envoyé par arrera-repo (archive tar : .spec + sources) ou un
+#       SRPM. aarch64 par QEMU (GitHub ne compile que ce qui est dans Git). Un tel paquet
+#       ne peut jamais être promu dans stable.
+#   ARRERA_BUILD_ID=<id> impose l'identifiant (donné par la file d'attente).
 #
 # Dans GitHub Actions (appelé par le workflow, jamais à la main) :
 #   build-package.sh --ci <id> <paquet> <version-fedora> <image> <commit>
@@ -27,8 +33,16 @@ if [[ "${1:-}" == "--ci" ]]; then
     ID="${2:-}"; PKG="${3:-}"; REL="${4:-}"; IMG="${5:-}"; WANT_COMMIT="${6:-}"
     [[ "$WANT_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "commit invalide"
 else
-    MODE=vps
+    MODE=vps; ORIGIN=git; LOCAL_FILE=""
+    case "${1:-}" in
+        --local) ORIGIN=local; LOCAL_FILE="${2:-}"; shift 2 ;;
+        --srpm)  ORIGIN=srpm;  LOCAL_FILE="${2:-}"; shift 2 ;;
+    esac
     PKG="${1:-}"; REL="${2:-44}"
+    if [[ $ORIGIN != git ]]; then
+        [[ -f "$LOCAL_FILE" ]] || die "fichier introuvable : $LOCAL_FILE"
+        LOCAL_FILE="$(realpath "$LOCAL_FILE")"
+    fi
 fi
 [[ "$PKG" =~ ^[a-z0-9][a-z0-9._+-]{0,99}$ ]] || die "nom de paquet invalide"
 [[ "$REL" =~ ^(44|46)$ ]] || die "version Fedora non prise en charge : $REL"
@@ -49,7 +63,10 @@ else
     ARRERA_CACHE="${ARRERA_CACHE:-/srv/arrera/cache}"
     ARRERA_ARM="${ARRERA_ARM:-github}"
     [[ "$ARRERA_ARM" =~ ^(github|qemu)$ ]] || die "ARRERA_ARM doit valoir github ou qemu"
-    ID="$(date +%Y%m%d-%H%M%S)-$PKG-f$REL"
+    ID="${ARRERA_BUILD_ID:-$(date +%Y%m%d-%H%M%S)-$PKG-f$REL}"
+    [[ "$ID" =~ ^[0-9]{8}-[0-9]{6}-[a-z0-9._+-]+-f(44|46)$ && "$ID" == *"-$PKG-f$REL" ]] \
+        || die "identifiant invalide : $ID"
+    [[ $ORIGIN != git ]] && ARRERA_ARM=qemu      # GitHub ne compile que depuis Git
     OUT="$ARRERA_STAGING/$ID"; LOG="$ARRERA_LOGS/$ID"
     WORK="$(mktemp -d "${HOME}/work.XXXXXX")"
     PODMAN=(podman)
@@ -59,7 +76,9 @@ else
     # de mémoire avec 4 Go et 6 tâches).
     MEM_ARM="${ARRERA_BUILD_MEM_ARM:-5g}"; JOBS_ARM="${ARRERA_BUILD_JOBS_ARM:-2}"
 fi
+[[ $MODE == ci ]] && ORIGIN=git
 META="$ARRERA_GIT/packages/$PKG/meta.toml"
+if [[ $ORIGIN == git ]]; then
 [[ -f "$META" ]] || die "paquet inconnu : $PKG"
 
 # --- Lecture de meta.toml (valeurs vérifiées) ---
@@ -80,6 +99,9 @@ for k, rx in checks.items():
     print("SRC_%s=%s" % (k.upper(), shlex.quote(v)))
 EOF
 )"
+else
+    SRC_GIT=""; SRC_COMMIT=""; SRC_SPEC=""; SRC_MODE="$ORIGIN"
+fi
 if [[ $MODE == ci && "$SRC_COMMIT" != "$WANT_COMMIT" ]]; then
     die "meta.toml de main ($SRC_COMMIT) différent du commit demandé par le VPS ($WANT_COMMIT)"
 fi
@@ -93,6 +115,7 @@ cleanup() {
     if [[ $MODE == vps && -d "$OUT" && ! -f "$OUT/build.json" ]]; then rm -rf "${OUT:?}"; fi
 }
 trap cleanup EXIT
+trap 'exit 143' TERM INT          # annulation : passe par cleanup
 # Pas de chmod sur $OUT/$LOG : builder n'est pas membre du groupe signer, et chmod
 # retirerait alors le bit setgid hérité du parent (groupe signer). umask 027 = mode 750.
 [[ $MODE == vps ]] && umask 027
@@ -100,7 +123,11 @@ mkdir -p "$OUT" "$LOG" "$WORK/src" "$WORK/out"
 exec > >(tee -a "$LOG/build.log") 2>&1
 
 echo "== Compilation $ID ($MODE)"
-echo "   source : $SRC_GIT @ $SRC_COMMIT ($SRC_SPEC, mode $SRC_MODE)"
+if [[ $ORIGIN == git ]]; then
+    echo "   source : $SRC_GIT @ $SRC_COMMIT ($SRC_SPEC, mode $SRC_MODE)"
+else
+    echo "   source : $ORIGIN, $(basename "$LOCAL_FILE") (ne pourra pas aller dans stable)"
+fi
 START=$(date +%s)
 
 # --- Image Fedora figée par son empreinte : la même pour le VPS et GitHub ---
@@ -114,12 +141,36 @@ if [[ $MODE == vps ]]; then
 fi
 echo "   image  : $IMG"
 
-# --- Récupération des sources au commit exact ---
-git -C "$WORK/src" init -q
-git -C "$WORK/src" fetch -q --depth 1 "$SRC_GIT" "$SRC_COMMIT"
-git -C "$WORK/src" -c advice.detachedHead=false checkout -q FETCH_HEAD
-[[ "$(git -C "$WORK/src" rev-parse HEAD)" == "$SRC_COMMIT" ]] || die "commit inattendu"
-[[ -f "$WORK/src/$SRC_SPEC" ]] || die "spec absent : $SRC_SPEC"
+# --- Récupération des sources ---
+case $ORIGIN in
+git)    # au commit exact
+    git -C "$WORK/src" init -q
+    git -C "$WORK/src" fetch -q --depth 1 "$SRC_GIT" "$SRC_COMMIT"
+    git -C "$WORK/src" -c advice.detachedHead=false checkout -q FETCH_HEAD
+    [[ "$(git -C "$WORK/src" rev-parse HEAD)" == "$SRC_COMMIT" ]] || die "commit inattendu"
+    [[ -f "$WORK/src/$SRC_SPEC" ]] || die "spec absent : $SRC_SPEC" ;;
+local)  # archive tar : extraction sûre (pas de chemin absolu, de .., de lien sortant)
+    python3 -I - "$LOCAL_FILE" "$WORK/src" <<'EOF' || die "archive refusée"
+import sys, tarfile
+with tarfile.open(sys.argv[1]) as t:
+    if sum(m.size for m in t.getmembers()) > 2 * 1024**3:
+        sys.exit("archive trop grosse une fois extraite")
+    t.extractall(sys.argv[2], filter="data")
+EOF
+    specs=("$WORK"/src/*.spec)
+    [[ ${#specs[@]} == 1 && -f "${specs[0]}" ]] || die "il faut exactement un .spec à la racine du dossier"
+    SRC_SPEC="$(basename "${specs[0]}")" ;;
+srpm)
+    [[ "$(rpm -qp --qf '%{NAME}' "$LOCAL_FILE" 2>/dev/null)" == "$PKG" ]] || die "le SRPM ne s'appelle pas $PKG"
+    [[ "$(rpm -qp --qf '%{SOURCERPM}' "$LOCAL_FILE" 2>/dev/null)" == "(none)" ]] || die "ce n'est pas un SRPM"
+    cp "$LOCAL_FILE" "$WORK/out/$PKG.src.rpm" ;;
+esac
+
+# Paquets Arrera déjà publiés dans testing, pour les dépendances de compilation entre
+# paquets Arrera (signatures vérifiées). Sur le VPS, le conteneur joint Nginx par
+# host-gateway (il ne peut pas joindre l'IP publique du VPS).
+ARRERA_REPO_URL="https://repos.arrera-software.fr"
+HOSTGW=(); [[ $MODE == vps ]] && HOSTGW=(--add-host "repos.arrera-software.fr:host-gateway")
 
 # Étape 1 (avec réseau) : outils, dépendances, et SRPM si $2 = srpm.
 prepare() {  # $1 = x86_64|aarch64, $2 = srpm|""
@@ -130,11 +181,16 @@ prepare() {  # $1 = x86_64|aarch64, $2 = srpm|""
         cachev=(-v "$cache:/var/cache/libdnf5:Z")
     fi
     echo "== [$arch] préparation (dépendances)"
-    "${PODMAN[@]}" run --name "a-$ID" --arch "$parch" --pull=missing \
+    "${PODMAN[@]}" run --name "a-$ID" --arch "$parch" --pull=missing "${HOSTGW[@]}" \
         -v "$WORK/src:/src:ro,Z" -v "$WORK/out:/out:Z" "${cachev[@]}" \
         -e SPEC="$SRC_SPEC" -e MODE="$SRC_MODE" -e VENDOR="$VENDOR" -e SRPM="$srpm" \
+        -e REL="$REL" -e URL="$ARRERA_REPO_URL" \
         "$IMG" bash -euo pipefail -c '
         echo "keepcache=True" >> /etc/dnf/dnf.conf
+        printf "%s\n" "[arrera-testing]" "name=Arrera testing" \
+            "baseurl=$URL/testing/$REL/\$basearch/" "gpgcheck=1" "repo_gpgcheck=1" \
+            "gpgkey=$URL/RPM-GPG-KEY-arrera" "skip_if_unavailable=True" \
+            > /etc/yum.repos.d/arrera-testing.repo
         dnf -q -y install rpm-build rpmdevtools rpmlint git-core dnf5-plugins >/dev/null
         if [[ $SRPM == srpm ]]; then
             mkdir -p /tmp/top/SOURCES /tmp/top/SPECS
@@ -144,8 +200,13 @@ prepare() {  # $1 = x86_64|aarch64, $2 = srpm|""
                 git config --global --add safe.directory /src
                 git -C /src archive --format=tar.gz --prefix="$N-$V/" -o "/tmp/top/SOURCES/$N-$V.tar.gz" HEAD
             fi
+            if [[ $MODE == local && ! -e "/src/$N-$V.tar.gz" ]]; then
+                # Dossier local : même archive que « git archive » (contenu du dossier).
+                tar -C /src --transform "s,^\./,$N-$V/," --exclude=./.git -czf "/tmp/top/SOURCES/$N-$V.tar.gz" .
+            fi
             cp -n /src/* /tmp/top/SOURCES/ 2>/dev/null || true      # patchs et sources locales
-            if [[ $MODE == spectool ]]; then spectool -g -C /tmp/top/SOURCES "/tmp/top/SPECS/$(basename "$SPEC")"; fi
+            # spectool ne remplace pas un fichier déjà présent (dossier local)
+            if [[ $MODE == spectool || $MODE == local ]]; then spectool -g -C /tmp/top/SOURCES "/tmp/top/SPECS/$(basename "$SPEC")"; fi
             rpmbuild -bs --define "_topdir /tmp/top" --define "vendor $VENDOR" "/tmp/top/SPECS/$(basename "$SPEC")"
             cp /tmp/top/SRPMS/*.src.rpm /out/
         fi
@@ -225,7 +286,7 @@ gh_tools_image() {
        [[ $(( $(date +%s) - $(date -d "$(podman image inspect -f '{{.Created}}' "$GH_TOOLS" | cut -d. -f1)" +%s) )) -gt 604800 ]]; then
         echo "== Construction de l'image d'outils $GH_TOOLS"
         printf 'FROM registry.fedoraproject.org/fedora:%s\nRUN dnf -y install gh && dnf clean all\n' "$REL" \
-            | podman build --pull=newer -q -t "$GH_TOOLS" -f - "$WORK/gh" >/dev/null || return 1
+            | podman build --pull=newer --arch "$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" -q -t "$GH_TOOLS" -f - "$WORK/gh" >/dev/null || return 1
     fi
 }
 
@@ -353,7 +414,11 @@ EOF
     echo "   OK : même SRPM, mêmes sources, mêmes sous-paquets"
 }
 
-prepare x86_64 srpm
+if [[ $ORIGIN == srpm ]]; then prepare x86_64; else prepare x86_64 srpm; fi
+if [[ $ORIGIN == local ]]; then
+    n=$(rpm -qp --qf '%{NAME}' "$WORK"/out/*.src.rpm)
+    [[ "$n" == "$PKG" ]] || die "le .spec s'appelle $n, pas $PKG"
+fi
 build x86_64 || die "échec x86_64 : voir $LOG/build.log"
 
 # Que des noarch ? Alors pas de compilation ARM.
@@ -389,7 +454,7 @@ cp "$WORK"/out/x86_64/*.rpm "$OUT/"
 compgen -G "$WORK/out/aarch64/*.rpm" >/dev/null && cp "$WORK"/out/aarch64/*.rpm "$OUT/"
 cp "$WORK"/out/rpmlint-*.log "$LOG/" 2>/dev/null || true
 cat > "$OUT/build.json.tmp" <<EOF
-{"id": "$ID", "package": "$PKG", "fedora": "$REL", "origin": "git",
+{"id": "$ID", "package": "$PKG", "fedora": "$REL", "origin": "$ORIGIN",
  "git": "$SRC_GIT", "commit": "$SRC_COMMIT", "spec": "$SRC_SPEC", "image": "$IMG",
  "noarch_only": $NOARCH_ONLY, "aarch64_on": "$ARRERA_ARM", "vendor": "$VENDOR",
  "duration_s": $(( $(date +%s) - START ))}

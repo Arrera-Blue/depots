@@ -1,0 +1,143 @@
+#!/bin/bash
+# arrera-repo : client du dépôt RPM Arrera (macOS et Linux).
+#
+# Envoie les demandes au VPS par SSH (réseau Tailscale) ; le VPS fait tout le travail.
+# Une compilation continue sur le VPS même si ce poste est éteint ou déconnecté.
+#
+# Configuration : ~/.config/arrera-repo/config
+#   HOST=<adresse Tailscale du VPS>
+#   BUILD_KEY=~/.ssh/arrera-build        # clé de compilation
+#   PROMOTE_KEY=~/.ssh/arrera-promote    # clé de promotion (responsable seulement)
+#
+# Compatible bash 3.2 (macOS) : pas de tableaux associatifs ni de ${x,,}.
+set -euo pipefail
+
+VERSION=1.0
+CONF="${ARRERA_REPO_CONF:-$HOME/.config/arrera-repo/config}"
+
+die() { echo "arrera-repo : $*" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+Usage :
+  arrera-repo build --git <paquet>       compile la version décrite dans Git (meta.toml)
+  arrera-repo build <dossier>            compile un dossier local (.spec + sources)
+  arrera-repo build <fichier.src.rpm>    compile un SRPM
+      options : --release <N>  --nowait  --arm github|qemu (--git seulement)
+      Les compilations locales et SRPM ne peuvent pas aller dans stable.
+  arrera-repo status [id]                état de la file ou d'une compilation
+  arrera-repo logs <id> [--follow] [--arch x86_64|aarch64]
+  arrera-repo cancel <id>
+  arrera-repo list [--stable] [--release <N>]
+  arrera-repo promote <paquet> [--release <N>]   testing -> stable (responsable seulement)
+
+Code de sortie non nul en cas d'échec.
+EOF
+}
+
+[[ -f "$CONF" ]] || die "configuration absente : $CONF (voir docs/arrera-repo.md)"
+HOST="" ; BUILD_KEY="" ; PROMOTE_KEY=""
+# Lecture ligne à ligne (le fichier n'est pas exécuté).
+while IFS='=' read -r k v; do
+    v="${v%%#*}"; v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    v="${v/#\~/$HOME}"
+    case "$k" in
+        HOST) HOST="$v" ;; BUILD_KEY) BUILD_KEY="$v" ;; PROMOTE_KEY) PROMOTE_KEY="$v" ;;
+    esac
+done < "$CONF"
+[[ -n "$HOST" ]] || die "HOST manquant dans $CONF"
+
+SSH_OPTS=(-T -o IdentitiesOnly=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
+
+ssh_build() {
+    [[ -f "$BUILD_KEY" ]] || die "clé de compilation introuvable : $BUILD_KEY"
+    ssh "${SSH_OPTS[@]}" -i "$BUILD_KEY" "arrera-build@$HOST" "$@"
+}
+ssh_promote() {
+    [[ -f "$PROMOTE_KEY" ]] || die "clé de promotion introuvable : $PROMOTE_KEY"
+    ssh "${SSH_OPTS[@]}" -i "$PROMOTE_KEY" "arrera-promote@$HOST" "$@"
+}
+
+valid_pkg() { [[ "$1" =~ ^[a-z0-9][a-z0-9._+-]{0,99}$ ]] || die "nom de paquet invalide : $1"; }
+valid_id()  { [[ "$1" =~ ^[0-9]{8}-[0-9]{6}-[a-z0-9._+-]+-f[0-9]+$ ]] || die "identifiant invalide : $1"; }
+valid_rel() { [[ "$1" =~ ^[0-9]{2}$ ]] || die "version de Fedora invalide : $1"; }
+
+follow() {  # suit la compilation jusqu'à la publication dans testing (ou l'échec)
+    echo "Suivi de $1 (Ctrl-C pour quitter : la compilation continue sur le VPS)"
+    ssh_build logs "$1" --follow
+}
+
+cmd_build() {
+    local git_pkg="" target="" rel="" nowait=0 arm="" id
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --git)     git_pkg="${2:-}"; shift 2 ;;
+            --release) rel="${2:-}"; valid_rel "$rel"; shift 2 ;;
+            --nowait)  nowait=1; shift ;;
+            --arm)     arm="${2:-}"; [[ "$arm" == github || "$arm" == qemu ]] || die "--arm : github ou qemu"; shift 2 ;;
+            --arch)    [[ "${2:-}" == all ]] || die "--arch : seule la valeur 'all' est prise en charge (un paquet n'est jamais publié pour une seule architecture ; utilisez ExclusiveArch dans le .spec)"; shift 2 ;;
+            -*)        die "option inconnue : $1" ;;
+            *)         target="$1"; shift ;;
+        esac
+    done
+    local relopt=(); [[ -n "$rel" ]] && relopt=(--release "$rel")
+    if [[ -n "$git_pkg" ]]; then
+        valid_pkg "$git_pkg"
+        local armopt=(); [[ -n "$arm" ]] && armopt=(--arm "$arm")
+        id="$(ssh_build build --git "$git_pkg" ${relopt[@]+"${relopt[@]}"} ${armopt[@]+"${armopt[@]}"})"
+    elif [[ -d "$target" ]]; then
+        local specs name
+        specs=$(find "$target" -maxdepth 1 -name '*.spec' | wc -l | tr -d ' ')
+        [[ "$specs" == 1 ]] || die "il faut exactement un .spec à la racine de $target"
+        name="$(sed -n 's/^Name:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$target"/*.spec | head -1)"
+        [[ "$name" != *%* ]] || die "Name: contient une macro : impossible de déduire le nom"
+        valid_pkg "$name"
+        echo "Envoi du dossier $target (paquet $name)…"
+        # COPYFILE_DISABLE : pas de fichiers ._* de macOS dans l'archive.
+        id="$(COPYFILE_DISABLE=1 tar -C "$target" --exclude .git -cf - . \
+              | ssh_build upload --name "$name" --kind tar ${relopt[@]+"${relopt[@]}"})"
+    elif [[ -f "$target" && "$target" == *.src.rpm ]]; then
+        local name
+        name="$(basename "$target" .src.rpm)"; name="${name%-*}"; name="${name%-*}"
+        valid_pkg "$name"
+        echo "Envoi du SRPM $target (paquet $name)…"
+        id="$(ssh_build upload --name "$name" --kind srpm ${relopt[@]+"${relopt[@]}"} < "$target")"
+    else
+        usage; exit 2
+    fi
+    valid_id "$id"
+    echo "Compilation en file : $id"
+    [[ $nowait == 1 ]] && return 0
+    follow "$id"
+}
+
+cmd_promote() {
+    local pkg="${1:-}"; shift || true
+    [[ -n "$pkg" ]] || die "usage : arrera-repo promote <paquet> [--release N]"
+    valid_pkg "$pkg"
+    local relopt=()
+    if [[ "${1:-}" == --release ]]; then valid_rel "${2:-}"; relopt=(--release "$2"); fi
+    local out id
+    out="$(ssh_promote promote "$pkg" ${relopt[@]+"${relopt[@]}"})" || { printf '%s\n' "$out"; exit 1; }
+    printf '%s\n' "$out" | grep -v '^CONFIRMATION:'
+    id="$(printf '%s\n' "$out" | sed -n 's/^CONFIRMATION:\(.*\)$/\1/p')"
+    valid_id "$id"
+    echo
+    printf 'Publier cette version dans stable ? Tapez « oui » pour confirmer : '
+    local ans; read -r ans
+    [[ "$ans" == oui ]] || { echo "Abandon : rien n'a été promu."; exit 1; }
+    ssh_promote promote "$pkg" ${relopt[@]+"${relopt[@]}"} --confirm "$id"
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+    build)   cmd_build "$@" ;;
+    status)  [[ $# -eq 0 ]] || valid_id "$1"; ssh_build status "$@" ;;
+    logs)    valid_id "${1:-}"; ssh_build logs "$@" ;;
+    cancel)  valid_id "${1:-}"; ssh_build cancel "$1" ;;
+    list)    ssh_build list "$@" ;;
+    promote) cmd_promote "$@" ;;
+    version|--version) echo "arrera-repo $VERSION" ;;
+    help|-h|--help|"") usage ;;
+    *) usage; exit 2 ;;
+esac

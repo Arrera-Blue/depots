@@ -66,6 +66,23 @@ Pour voir ce que propose le dépôt :
 dnf --repo=arrera-testing list --available
 ```
 
+### Paquets de débogage (facultatif)
+
+Les paquets `-debuginfo` et `-debugsource` sont dans un dépôt à part :
+
+```bash
+sudo tee /etc/yum.repos.d/arrera-testing-debug.repo <<'EOF'
+[arrera-testing-debug]
+name=Arrera Blue $releasever - testing - debug
+baseurl=https://repos.arrera-software.fr/testing/$releasever/debug/$basearch/
+enabled=0
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://repos.arrera-software.fr/RPM-GPG-KEY-arrera
+EOF
+sudo dnf --enablerepo=arrera-testing-debug install abpm-debuginfo
+```
+
 ### Retirer le dépôt
 
 ```bash
@@ -78,6 +95,9 @@ Plus tard, un paquet `arrera-release` installera automatiquement la configuratio
 et sa clé.
 
 ## Paquets disponibles
+
+La liste à jour, avec les versions de testing et de stable, est sur
+[repos.arrera-software.fr](https://repos.arrera-software.fr).
 
 | Paquet | Description | Type |
 |---|---|---|
@@ -117,7 +137,13 @@ signature (la clé ne quitte jamais le serveur) → testing → stable (après t
 | `packages/<nom>/meta.toml` | description d'un paquet (source et commit à compiler) |
 | `scripts/build-package.sh` | compilation (serveur et GitHub Actions) |
 | `scripts/sign-publish.sh` | signature et publication dans `testing` |
+| `scripts/repo-meta.sh` | métadonnées signées, publiées de façon atomique |
+| `scripts/arrera-ops` | file d'attente, suivi de Git, publication, promotion, page web, conservation, alertes |
+| `scripts/deploy.sh` | déploiement sur le serveur |
+| `cli/arrera-repo` | outil du responsable (macOS et Linux) |
 | `.github/workflows/build-aarch64.yml` | compilation aarch64 sur GitHub Actions |
+| `docs/arrera-repo.md` | installation et utilisation de `arrera-repo` |
+| `docs/automatisation.md` | fonctionnement de l'automatisation sur le serveur |
 | `docs/cle-gpg.md` | création et gestion de la clé de signature |
 | `docs/compilation-arm-github.md` | fonctionnement et sécurité de la compilation ARM sur GitHub |
 | `docs/durees-compilation.md` | durées de compilation mesurées |
@@ -140,5 +166,7 @@ signature (la clé ne quitte jamais le serveur) → testing → stable (après t
    categorie = ""          # ou "education"
    ```
 
-3. Ouvrez une pull request. La compilation et la publication dans `testing` sont
-   lancées depuis le serveur d'Arrera.
+3. Ouvrez une pull request. Une fois fusionnée dans `main`, le serveur compile le
+   paquet et le publie dans `testing`, en 5 minutes au plus et sans autre action.
+   Le responsable peut aussi lancer une compilation avec
+   [`arrera-repo`](docs/arrera-repo.md).

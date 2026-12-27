@@ -1,0 +1,865 @@
+#!/usr/bin/python3 -I
+"""Automatisation du dépôt RPM Arrera (VPS).
+
+Une sous-commande par rôle ; chacune tourne sous le compte indiqué :
+
+  server <build|promote>   comptes arrera-build / arrera-promote (commande SSH imposée)
+  worker                   builder : exécute la file d'attente
+  sync                     builder : suit Git, met en file les paquets modifiés
+  purge-local              builder : journaux, zone d'attente, images Podman
+  diskcheck                builder : alerte si le disque est presque plein
+  publish-pending          signer  : signe et publie dans testing ce qui attend
+  promote <paquet> <ver> [id]  signer (via sudo depuis arrera-promote) : testing -> stable
+  page                     signer  : page web statique du dépôt
+  purge-repo [--apply]     signer  : politique de conservation
+
+Aucun texte reçu n'est exécuté : tout argument est validé par une expression régulière
+ou une liste fermée, et les programmes sont appelés sans shell.
+"""
+import fcntl, html, json, os, re, shlex, shutil, signal, smtplib, subprocess, sys, time
+import tomllib, urllib.request
+from email.message import EmailMessage
+from pathlib import Path
+
+ROOT = Path(os.environ.get("ARRERA_ROOT", "/srv/arrera"))   # autre racine : tests sur une copie
+QUEUE, STATE, LOGS = ROOT / "queue", ROOT / "state", ROOT / "logs"
+STAGING, REPO, GIT = ROOT / "staging", ROOT / "repo", ROOT / "git/depots"
+LIBEXEC = Path("/usr/local/libexec/arrera")
+CONF_FILE = Path("/etc/arrera/arrera.conf")
+
+RX_PKG = re.compile(r"[a-z0-9][a-z0-9._+-]{0,99}")
+RX_ID = re.compile(r"[0-9]{8}-[0-9]{6}-([a-z0-9][a-z0-9._+-]{0,99})-f(44|46)")
+UPLOAD_MAX = 512 * 1024 * 1024
+TERMINAL = {"published", "failed", "cancelled", "publish-failed"}
+
+
+# ----------------------------------------------------------------- utilitaires
+
+def conf():
+    c = {"default_release": 44, "releases": [44], "mail_to": "", "mail_from": "",
+         "smtp_host": "127.0.0.1", "smtp_port": 25, "disk_alert_percent": 85,
+         "testing_days": 30, "stable_keep": 3, "logs_days": 90, "purge_apply": False,
+         "repo_url": "https://repos.arrera-software.fr"}
+    if CONF_FILE.exists():
+        c.update(tomllib.loads(CONF_FILE.read_text()))
+    return c
+
+
+def fail(msg, code=1):
+    print(f"ERREUR : {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def read_json(p):
+    try:
+        return json.loads(Path(p).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(p, data, mode=0o644):
+    p = Path(p)
+    tmp = p.with_name("." + p.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False))
+    os.chmod(tmp, mode)
+    os.replace(tmp, p)
+
+
+def notify(subject, body):
+    """E-mail d'alerte, via le serveur mail du VPS (simple client SMTP)."""
+    c = conf()
+    print(f"ALERTE : {subject}", file=sys.stderr)
+    if not c["mail_to"]:
+        return
+    m = EmailMessage()
+    m["Subject"] = f"[depot Arrera] {subject}"
+    m["From"] = c["mail_from"] or c["mail_to"]
+    m["To"] = c["mail_to"]
+    m.set_content(body)
+    try:
+        with smtplib.SMTP(c["smtp_host"], c["smtp_port"], timeout=30) as s:
+            s.send_message(m)
+    except (OSError, smtplib.SMTPException) as e:
+        print(f"envoi de l'alerte impossible : {e}", file=sys.stderr)
+
+
+def tail(p, n=60):
+    try:
+        return "".join(Path(p).read_text(errors="replace").splitlines(True)[-n:])
+    except OSError:
+        return "(journal absent)"
+
+
+def check_release(r):
+    c = conf()
+    try:
+        r = int(r)
+    except (TypeError, ValueError):
+        fail("version de Fedora invalide")
+    if r not in c["releases"]:
+        fail(f"version de Fedora non prise en charge : {r} (possibles : {c['releases']})")
+    return r
+
+
+def check_pkg(p):
+    if not isinstance(p, str) or not RX_PKG.fullmatch(p):
+        fail("nom de paquet invalide")
+    return p
+
+
+def check_id(i):
+    if not isinstance(i, str) or not RX_ID.fullmatch(i):
+        fail("identifiant invalide")
+    return i
+
+
+def lock(name, wait=True):
+    f = open(Path.home() / f"{name}.lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BlockingIOError:
+        return None
+    return f
+
+
+# ----------------------------------------------------------------- état
+
+def build_state(i):
+    """État d'une compilation, vu par tous : file, worker, signer."""
+    if (STATE / "published" / f"{i}.json").exists():
+        return "published"
+    if (STATE / "publish-failed" / i).exists():
+        return "publish-failed"
+    s = read_json(STATE / "builds" / f"{i}.json")
+    if s:
+        return s.get("state", "?")
+    if (QUEUE / "incoming" / f"{i}.json").exists():
+        return "queued"
+    return None
+
+
+LABELS = {"queued": "en attente", "running": "en cours", "staged": "compilé, en attente de signature",
+          "published": "publié dans testing", "failed": "échec de compilation",
+          "cancelled": "annulé", "publish-failed": "échec de signature ou de publication"}
+
+
+def arch_status(i):
+    """Par architecture, d'après durees.txt écrit par build-package.sh."""
+    out = {}
+    try:
+        for line in (LOGS / i / "durees.txt").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                arch = parts[0].replace("-github", "")
+                out[arch] = "échec" if parts[1] == "ECHEC" else f"ok ({parts[-1]} s)"
+    except OSError:
+        pass
+    return out
+
+
+def new_id(pkg, rel):
+    while True:
+        i = time.strftime("%Y%m%d-%H%M%S") + f"-{pkg}-f{rel}"
+        if build_state(i) is None and not (LOGS / i).exists():
+            return i
+        time.sleep(1)
+
+
+def enqueue(pkg, rel, kind="git", upload=None, arm="github", after=(), by="ssh", i=None):
+    i = i or new_id(pkg, rel)
+    req = {"id": i, "package": pkg, "release": rel, "kind": kind, "upload": upload,
+           "arm": arm, "after": list(after), "by": by, "requested_at": int(time.time())}
+    old = os.umask(0o007)
+    try:
+        write_json(QUEUE / "incoming" / f"{i}.json", req, mode=0o660)
+    finally:
+        os.umask(old)
+    return i
+
+
+# ----------------------------------------------------------------- server (SSH)
+
+def srv_build(args):
+    c = conf()
+    pkg = rel = None
+    arm = "github"
+    it = iter(args)
+    for a in it:
+        if a == "--git":
+            pkg = check_pkg(next(it, None))
+        elif a == "--release":
+            rel = check_release(next(it, None))
+        elif a == "--arm":
+            arm = next(it, None)
+            if arm not in ("github", "qemu"):
+                fail("--arm : github ou qemu")
+        else:
+            fail(f"option inconnue : {a}")
+    if not pkg:
+        fail("usage : build --git <paquet> [--release N] [--arm github|qemu]")
+    if not (GIT / "packages" / pkg / "meta.toml").is_file():
+        fail(f"paquet inconnu dans Git : {pkg}")
+    print(enqueue(pkg, rel or c["default_release"], arm=arm))
+
+
+def srv_upload(args):
+    c = conf()
+    pkg = kind = rel = None
+    it = iter(args)
+    for a in it:
+        if a == "--name":
+            pkg = check_pkg(next(it, None))
+        elif a == "--kind":
+            kind = next(it, None)
+            if kind not in ("tar", "srpm"):
+                fail("--kind : tar ou srpm")
+        elif a == "--release":
+            rel = check_release(next(it, None))
+        else:
+            fail(f"option inconnue : {a}")
+    if not pkg or not kind:
+        fail("usage : upload --name <paquet> --kind tar|srpm [--release N]  (données sur l'entrée standard)")
+    rel = rel or c["default_release"]
+    i = new_id(pkg, rel)
+    dest = QUEUE / "uploads" / (f"{i}.tar" if kind == "tar" else f"{i}.src.rpm")
+    old = os.umask(0o007)
+    size = 0
+    try:
+        with open(dest, "xb") as f:
+            while chunk := sys.stdin.buffer.read(1 << 20):
+                size += len(chunk)
+                if size > UPLOAD_MAX:
+                    f.close()
+                    dest.unlink()
+                    fail("envoi trop gros (512 Mo au plus)")
+                f.write(chunk)
+    finally:
+        os.umask(old)
+    if size == 0:
+        dest.unlink()
+        fail("aucune donnée reçue")
+    print(enqueue(pkg, rel, kind="local" if kind == "tar" else "srpm", upload=dest.name, arm="qemu", i=i))
+
+
+def srv_status(args):
+    if args:
+        i = check_id(args[0])
+        st = build_state(i)
+        if st is None:
+            fail("compilation inconnue")
+        print(f"{i} : {LABELS.get(st, st)}")
+        for arch, s in arch_status(i).items():
+            print(f"  {arch:8} {s}")
+        rec = read_json(STATE / "builds" / f"{i}.json") or {}
+        if rec.get("message"):
+            print(f"  {rec['message']}")
+        sys.exit(0 if st != "failed" and st != "publish-failed" else 1)
+    rows = []
+    for p in sorted((QUEUE / "incoming").glob("*.json")):
+        rows.append(p.stem)
+    recent = sorted((STATE / "builds").glob("*.json"), key=lambda p: p.stat().st_mtime)[-15:]
+    rows += [p.stem for p in recent if p.stem not in rows]
+    if not rows:
+        print("File vide, aucune compilation récente.")
+    for i in rows:
+        print(f"{i:55} {LABELS.get(build_state(i), '?')}")
+
+
+def srv_logs(args):
+    if not args:
+        fail("usage : logs <id> [--follow] [--arch x86_64|aarch64]")
+    i = check_id(args[0])
+    follow = "--follow" in args[1:]
+    arch = None
+    if "--arch" in args:
+        k = args.index("--arch")
+        arch = args[k + 1] if k + 1 < len(args) else None
+        if arch not in ("x86_64", "aarch64"):
+            fail("--arch : x86_64 ou aarch64")
+    for a in args[1:]:
+        if a not in ("--follow", "--arch", "x86_64", "aarch64"):
+            fail(f"option inconnue : {a}")
+    if build_state(i) is None:
+        fail("compilation inconnue")
+    log = LOGS / i / "build.log"
+    if arch == "aarch64" and (LOGS / i / "github" / "build.log").exists():
+        log = LOGS / i / "github" / "build.log"
+    pos = 0
+    while True:
+        try:
+            with open(log, "rb") as f:
+                f.seek(pos)
+                data = f.read()
+                pos += len(data)
+            if data:
+                sys.stdout.write(data.decode(errors="replace"))
+                sys.stdout.flush()
+        except FileNotFoundError:
+            pass
+        st = build_state(i)
+        if not follow or st in TERMINAL:
+            break
+        time.sleep(2)
+    if follow:
+        print(f"\n== {i} : {LABELS.get(st, st)}")
+        sys.exit(0 if st == "published" else 1)
+
+
+def srv_cancel(args):
+    if len(args) != 1:
+        fail("usage : cancel <id>")
+    i = check_id(args[0])
+    st = build_state(i)
+    if st not in ("queued", "running"):
+        fail(f"impossible d'annuler : {LABELS.get(st, 'inconnue')}")
+    old = os.umask(0o007)
+    try:
+        (QUEUE / "cancel" / i).touch()
+    finally:
+        os.umask(old)
+    print(f"annulation demandée : {i}")
+
+
+def published_records(channel="testing"):
+    d = STATE / ("published" if channel == "testing" else "stable")
+    recs = []
+    for p in d.glob("*.json"):
+        r = read_json(p)
+        if r and not r.get("purged_at"):
+            recs.append(r)
+    return sorted(recs, key=lambda r: r.get("published_at", 0))
+
+
+def srv_list(args):
+    c = conf()
+    channel = "stable" if "--stable" in args else "testing"
+    rel = c["default_release"]
+    if "--release" in args:
+        k = args.index("--release")
+        rel = check_release(args[k + 1] if k + 1 < len(args) else None)
+    latest = {}
+    for r in published_records(channel):
+        if str(r.get("fedora")) == str(rel):
+            latest[r["package"]] = r
+    if not latest:
+        print(f"Aucun paquet dans {channel}/{rel}.")
+    for pkg, r in sorted(latest.items()):
+        nevr = srpm_nevr(r)
+        arches = sorted({f.split("/")[2] for f in r["files"] if f.split("/")[2] in ("x86_64", "aarch64")})
+        print(f"{pkg:35} {nevr:40} {','.join(arches):15} {r.get('origin')}")
+
+
+def srpm_nevr(r):
+    for f in r.get("files", []):
+        if f.endswith(".src.rpm"):
+            return Path(f).name[:-len(".src.rpm")]
+    return "?"
+
+
+def srv_promote(args):
+    c = conf()
+    pkg = check_pkg(args[0]) if args else fail("usage : promote <paquet> [--release N] [--confirm <id>]")
+    rel, confirm = c["default_release"], None
+    it = iter(args[1:])
+    for a in it:
+        if a == "--release":
+            rel = check_release(next(it, None))
+        elif a == "--confirm":
+            confirm = check_id(next(it, None))
+        else:
+            fail(f"option inconnue : {a}")
+    cmd = ["sudo", "-n", "-u", "signer", str(LIBEXEC / "arrera-ops"), "promote", pkg, str(rel)]
+    if confirm:
+        cmd.append(confirm)
+    os.execv("/usr/bin/sudo", cmd)
+
+
+def cmd_server(argv):
+    role = argv[0] if argv else ""
+    try:
+        args = shlex.split(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+    except ValueError:
+        fail("commande illisible")
+    allowed = {"build": {"build": srv_build, "upload": srv_upload, "status": srv_status,
+                         "logs": srv_logs, "cancel": srv_cancel, "list": srv_list},
+               "promote": {"promote": srv_promote, "list": srv_list}}.get(role)
+    if allowed is None:
+        fail("rôle inconnu")
+    if not args or args[0] not in allowed:
+        fail("commandes possibles : " + ", ".join(sorted(allowed)))
+    allowed[args[0]](args[1:])
+
+
+# ----------------------------------------------------------------- worker (builder)
+
+def next_request():
+    reqs = []
+    for p in (QUEUE / "incoming").glob("*.json"):
+        r = read_json(p)
+        if not r or not RX_ID.fullmatch(str(r.get("id"))) or r["id"] != p.stem:
+            p.unlink(missing_ok=True)      # demande illisible ou incohérente : écartée
+            continue
+        reqs.append(r)
+    # x86_64 d'abord : les compilations entièrement émulées (QEMU) passent en dernier.
+    reqs.sort(key=lambda r: (r.get("arm") == "qemu", r.get("requested_at", 0), r["id"]))
+    for r in reqs:
+        i = r["id"]
+        if (QUEUE / "cancel" / i).exists():
+            finish(r, "cancelled", "annulé avant le début")
+            continue
+        deps = [build_state(d) for d in r.get("after", [])]
+        if any(s in ("failed", "cancelled", "publish-failed", None) for s in deps):
+            finish(r, "failed", "une dépendance n'a pas abouti : " + ", ".join(r["after"]))
+            continue
+        if all(s == "published" for s in deps):
+            return r
+    return None
+
+
+def finish(r, state, message=""):
+    i = r["id"]
+    rec = read_json(STATE / "builds" / f"{i}.json") or dict(r)
+    rec.update({"state": state, "message": message, "finished_at": int(time.time())})
+    write_json(STATE / "builds" / f"{i}.json", rec)
+    (QUEUE / "incoming" / f"{i}.json").unlink(missing_ok=True)
+    (QUEUE / "cancel" / i).unlink(missing_ok=True)
+    if r.get("upload"):
+        (QUEUE / "uploads" / Path(r["upload"]).name).unlink(missing_ok=True)
+    if state == "failed":
+        notify(f"échec : {i}", f"{message}\n\nFin du journal ({LOGS / i / 'build.log'}) :\n\n"
+               + tail(LOGS / i / "build.log"))
+
+
+def run_build(r):
+    i, pkg, rel = r["id"], check_pkg(r["package"]), check_release(r["release"])
+    cmd = [str(LIBEXEC / "build-package.sh")]
+    if r["kind"] in ("local", "srpm"):
+        up = QUEUE / "uploads" / Path(str(r["upload"])).name
+        cmd += ["--local" if r["kind"] == "local" else "--srpm", str(up)]
+    elif r["kind"] != "git":
+        return finish(r, "failed", "type de demande inconnu")
+    cmd += [pkg, str(rel)]
+    env = dict(os.environ, ARRERA_BUILD_ID=i, ARRERA_ARM=r.get("arm", "github"))
+    rec = dict(r, state="running", started_at=int(time.time()))
+    write_json(STATE / "builds" / f"{i}.json", rec)
+    (QUEUE / "incoming" / f"{i}.json").unlink(missing_ok=True)
+    print(f"== début {i}", flush=True)
+    p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    while p.poll() is None:
+        if (QUEUE / "cancel" / i).exists():
+            os.killpg(p.pid, signal.SIGTERM)
+            try:
+                p.wait(120)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+            return finish(r, "cancelled", "annulé pendant la compilation")
+        time.sleep(3)
+    if p.returncode == 0 and (STAGING / i / "build.json").exists():
+        finish(r, "staged")
+    else:
+        finish(r, "failed", f"build-package.sh a échoué (code {p.returncode})")
+    print(f"== fin {i} : {build_state(i)}", flush=True)
+
+
+def cmd_worker(argv):
+    if lock("worker", wait=False) is None:
+        fail("un worker tourne déjà")
+    print("worker démarré", flush=True)
+    while True:
+        r = next_request()
+        if r:
+            try:
+                run_build(r)
+            except Exception as e:          # une demande ne doit pas arrêter la file
+                finish(r, "failed", f"erreur interne du worker : {e}")
+        else:
+            time.sleep(5)
+
+
+# ----------------------------------------------------------------- sync (builder)
+
+def git(*a, check=True):
+    return subprocess.run(["git", "-C", str(GIT), *a], check=check, capture_output=True, text=True).stdout.strip()
+
+
+def spec_info(meta):
+    """Nom, sous-paquets et BuildRequires du .spec au commit indiqué (lecture sur GitHub)."""
+    s = meta["source"]
+    m = re.fullmatch(r"https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(\.git)?", s["git"])
+    if not m or not re.fullmatch(r"[0-9a-f]{40}", s["commit"]) or ".." in s["spec"]:
+        return None
+    url = f"https://raw.githubusercontent.com/{m[1]}/{m[2]}/{s['commit']}/{s['spec']}"
+    try:
+        txt = urllib.request.urlopen(url, timeout=30).read(2_000_000).decode(errors="replace")
+    except OSError:
+        return None
+    name = (re.search(r"^Name:\s*(\S+)", txt, re.M) or [None, None])[1]
+    provides, breq = set(), set()
+    if name and "%" not in name:
+        provides.add(name)
+        for sub in re.finditer(r"^%package\s+(-n\s+)?(\S+)", txt, re.M):
+            provides.add(sub[2] if sub[1] else f"{name}-{sub[2]}")
+    for line in re.findall(r"^BuildRequires:\s*(.+)$", txt, re.M):
+        for tok in re.split(r"[\s,]+", line):
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", tok) and not re.fullmatch(r"[0-9.]+", tok):
+                breq.add(tok)
+    return {"provides": provides, "buildrequires": breq}
+
+
+def cmd_sync(argv):
+    c = conf()
+    if lock("sync", wait=False) is None:
+        return
+    head_file = STATE / "sync" / "head"
+    git("fetch", "-q", "origin", "main")
+    new = git("rev-parse", "origin/main")
+    old = head_file.read_text().strip() if head_file.exists() else ""
+    if old == new:
+        return
+    changed = []
+    if old:
+        out = git("diff", "--name-status", old, new, "--", "packages/", check=False)
+        for line in out.splitlines():
+            st, *paths = line.split("\t")
+            m = re.fullmatch(r"packages/([a-z0-9][a-z0-9._+-]{0,99})/meta\.toml", paths[-1])
+            if m and st[0] in "AMR":
+                changed.append(m[1])
+    git("reset", "-q", "--hard", new)       # copie de travail lue par les compilations
+    if not old:
+        print(f"première synchronisation : {new} (rien n'est compilé)")
+    rel = c["default_release"]
+    infos = {}
+    for pkg in changed:
+        try:
+            meta = tomllib.loads((GIT / "packages" / pkg / "meta.toml").read_text())
+        except (OSError, ValueError) as e:
+            notify(f"meta.toml illisible : {pkg}", str(e))
+            continue
+        infos[pkg] = spec_info(meta) or {"provides": set(), "buildrequires": set()}
+    # Ordre des dépendances (entre paquets du même lot) : tri topologique.
+    deps = {p: {q for q in infos if q != p and infos[p]["buildrequires"] & infos[q]["provides"]}
+            for p in infos}
+    order, seen = [], set()
+
+    def visit(p, stack=()):
+        if p in seen:
+            return
+        if p in stack:          # cycle : on l'ignore et on le signale
+            notify("dépendances circulaires", " -> ".join(stack + (p,)))
+            return
+        for q in sorted(deps[p]):
+            visit(q, stack + (p,))
+        seen.add(p)
+        order.append(p)
+
+    for p in sorted(infos):
+        visit(p)
+    ids = {}
+    for p in order:
+        ids[p] = enqueue(p, rel, after=[ids[q] for q in deps[p] if q in ids], by=f"git {new[:12]}")
+        print(f"en file : {ids[p]}" + (f" (après {', '.join(ids[q] for q in deps[p] if q in ids)})" if deps[p] else ""))
+        time.sleep(1)           # identifiants distincts
+    head_file.write_text(new + "\n")
+
+
+# ----------------------------------------------------------------- publication (signer)
+
+def cmd_publish_pending(argv):
+    lk = lock("publisher", wait=False)
+    if lk is None:
+        return
+    done = False
+    for d in sorted(STAGING.iterdir()) if STAGING.exists() else []:
+        i = d.name
+        if not RX_ID.fullmatch(i) or not (d / "build.json").exists():
+            continue
+        if (STATE / "published" / f"{i}.json").exists() or (STATE / "publish-failed" / i).exists():
+            continue
+        p = subprocess.run([str(LIBEXEC / "sign-publish.sh"), i], capture_output=True, text=True, env=sub_env())
+        out = p.stdout + p.stderr
+        if p.returncode == 0:
+            print(f"publié : {i}", flush=True)
+            done = True
+        else:
+            (STATE / "publish-failed" / i).write_text(out[-4000:])
+            notify(f"échec de publication : {i}", out[-4000:])
+        try:
+            (STATE / "publish-logs").mkdir(exist_ok=True)
+            (STATE / "publish-logs" / f"{i}.log").write_text(out)
+        except OSError:
+            pass
+    if done:
+        cmd_page([])
+
+
+def files_exist(rec):
+    return all((REPO / f).exists() for f in rec.get("files", []))
+
+
+def cmd_promote(argv):
+    """Testing -> stable. Lancé par le responsable (clé de promotion), jamais par un agent."""
+    if len(argv) not in (2, 3):
+        fail("usage : promote <paquet> <version> [id-de-confirmation]")
+    pkg, rel = check_pkg(argv[0]), check_release(argv[1])
+    confirm = check_id(argv[2]) if len(argv) == 3 else None
+    cands = [r for r in published_records("testing")
+             if r["package"] == pkg and str(r.get("fedora")) == str(rel) and files_exist(r)]
+    if not cands:
+        fail(f"aucune version de {pkg} dans testing/{rel}")
+    r = cands[-1]
+    i = r["id"]
+    if (STATE / "stable" / f"{i}.json").exists():
+        fail(f"{srpm_nevr(r)} est déjà dans stable")
+    if r.get("origin") != "git":
+        fail("refusé : ce paquet a été compilé depuis un dossier local ou un SRPM. "
+             "Seule une version issue de Git peut aller dans stable.")
+    arches = {f.split("/")[2] for f in r["files"]}
+    if not r.get("noarch_only") and "aarch64" not in arches:
+        srpm = next((REPO / f for f in r["files"] if f.endswith(".src.rpm")), None)
+        excl = subprocess.run(["rpm", "-qp", "--qf", "[%{EXCLUSIVEARCH} ]", str(srpm)],
+                              capture_output=True, text=True).stdout.split() if srpm else []
+        if not (excl and "aarch64" not in excl):
+            fail("refusé : il manque l'architecture aarch64 et le .spec ne la limite pas (ExclusiveArch)")
+    dests = [f.replace("testing/", "stable/", 1) for f in r["files"]]
+    print(f"Paquet       : {pkg}")
+    print(f"Version      : {srpm_nevr(r)}")
+    print(f"Compilation  : {i}  (commit {r.get('commit', '?')[:12]})")
+    print(f"Publié       : {time.strftime('%d/%m/%Y %H:%M', time.localtime(r['published_at']))} dans testing")
+    print(f"Fichiers     : {len(dests)} -> stable/{rel}")
+    if confirm is None:
+        print(f"\nCONFIRMATION:{i}")
+        return
+    if confirm != i:
+        fail("la version dans testing a changé depuis la demande : relancez promote")
+    for d in dests:
+        if (REPO / d).exists():
+            fail(f"déjà présent dans stable : {d}")
+    lk = lock("repo")
+    for s, d in zip(r["files"], dests):
+        (REPO / d).parent.mkdir(parents=True, exist_ok=True)
+        tmp = (REPO / d).with_name("." + Path(d).name + ".tmp")
+        shutil.copyfile(REPO / s, tmp)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, REPO / d)
+    subprocess.run([str(LIBEXEC / "repo-meta.sh"), "stable", str(rel), "--locked"], check=True, env=sub_env())
+    lk.close()
+    rec = dict(r, channel="stable", published_at=int(time.time()), files=dests, promoted_from=i)
+    write_json(STATE / "stable" / f"{i}.json", rec)
+    print(f"\n== {srpm_nevr(r)} publié dans stable/{rel}")
+    cmd_page([])
+
+
+# ----------------------------------------------------------------- page web (signer)
+
+def rpm_info(path, cache={}):
+    if path not in cache:
+        out = subprocess.run(["rpm", "-qp", "--qf", "%{SUMMARY}\t%{URL}\t%{VERSION}-%{RELEASE}", str(path)],
+                             capture_output=True, text=True).stdout.split("\t")
+        cache[path] = (out + ["", "", ""])[:3]
+    return cache[path]
+
+
+def category(pkg):
+    try:
+        m = tomllib.loads((GIT / "packages" / pkg / "meta.toml").read_text())
+        return m.get("affichage", {}).get("categorie", "")
+    except (OSError, ValueError):
+        return ""
+
+
+def cmd_page(argv):
+    c = conf()
+    e = html.escape
+    rows_by_rel = {}
+    for channel in ("testing", "stable"):
+        for r in published_records(channel):
+            if not files_exist(r):
+                continue
+            key = (str(r["fedora"]), r["package"])
+            rows_by_rel.setdefault(key, {})[channel] = r
+    parts = []
+    for rel in sorted({k[0] for k in rows_by_rel}, reverse=True):
+        parts.append(f"<h2>Fedora {e(rel)}</h2><table><thead><tr><th>Paquet</th><th>Description</th>"
+                     "<th>testing</th><th>stable</th><th>Architectures</th></tr></thead><tbody>")
+        for (r_rel, pkg), chans in sorted(rows_by_rel.items()):
+            if r_rel != rel:
+                continue
+            ref = chans.get("testing") or chans.get("stable")
+            srpm = next((REPO / f for f in ref["files"] if f.endswith(".src.rpm")), None)
+            summary, url, _ = rpm_info(srpm) if srpm else ("", "", "")
+            arches = sorted({f.split("/")[2] for ch in chans.values() for f in ch["files"]
+                             if f.split("/")[2] in ("x86_64", "aarch64")})
+            badge = '<span class="edu">Éducatif</span>' if category(pkg) == "education" else ""
+            name = f'<a href="{e(url)}">{e(pkg)}</a>' if url.startswith("https://") else e(pkg)
+            ver = lambda ch: e(rpm_info(next(REPO / f for f in chans[ch]["files"] if f.endswith(".src.rpm")))[2]) if ch in chans else "—"
+            parts.append(f"<tr><td>{name} {badge}</td><td>{e(summary)}</td><td>{ver('testing')}</td>"
+                         f"<td>{ver('stable')}</td><td>{e(', '.join(arches))}</td></tr>")
+        parts.append("</tbody></table>")
+    if not parts:
+        parts.append("<p>Aucun paquet publié pour l'instant.</p>")
+    url = e(c["repo_url"])
+    page = f"""<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dépôt RPM Arrera Blue</title>
+<style>
+body{{font-family:system-ui,sans-serif;max-width:68rem;margin:2rem auto;padding:0 1rem;color:#1d2433;line-height:1.5}}
+h1{{margin-bottom:.2rem}} .sub{{color:#5b6475;margin-top:0}}
+table{{border-collapse:collapse;width:100%;margin:1rem 0 2rem}} th,td{{text-align:left;padding:.45rem .6rem;border-bottom:1px solid #e3e6ec;vertical-align:top}}
+th{{background:#f4f6f9;font-weight:600}} a{{color:#1f5fbf}}
+.edu{{display:inline-block;font-size:.75rem;padding:.05rem .45rem;border-radius:.6rem;background:#e6f4ea;color:#1e6b34;border:1px solid #b7dfc2;margin-left:.3rem}}
+pre{{background:#f4f6f9;padding:.8rem;overflow-x:auto;border-radius:.3rem}} code{{font-size:.9em}}
+footer{{color:#5b6475;font-size:.85rem;margin-top:3rem}}
+</style></head><body>
+<h1>Dépôt RPM Arrera Blue</h1>
+<p class="sub">Paquets signés pour Arrera Blue, en x86_64 et aarch64.</p>
+{''.join(parts)}
+<h2>Installer le dépôt (canal testing)</h2>
+<pre><code>sudo tee /etc/yum.repos.d/arrera-testing.repo &lt;&lt;'EOF'
+[arrera-testing]
+name=Arrera Blue $releasever - testing
+baseurl={url}/testing/$releasever/$basearch/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey={url}/RPM-GPG-KEY-arrera
+EOF</code></pre>
+<p>Empreinte de la clé à vérifier à l'import :<br><code>AB5BF52C18EE93762B71AF7F3D4EE448E3256DB6</code>
+(Arrera Blue Repository &lt;blue@arrera-software.fr&gt;)</p>
+<p>Paquets de débogage : <code>{url}/testing/$releasever/debug/$basearch/</code></p>
+<footer>Mis à jour le {time.strftime('%d/%m/%Y à %H:%M')} ·
+<a href="https://github.com/Arrera-Blue/depots">github.com/Arrera-Blue/depots</a> ·
+<a href="testing/">parcourir les fichiers</a></footer>
+</body></html>
+"""
+    tmp = REPO / ".index.html.tmp"
+    tmp.write_text(page)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, REPO / "index.html")
+
+
+# ----------------------------------------------------------------- conservation
+
+def cmd_purge_repo(argv):
+    """testing : la dernière version reste ; les plus anciennes partent après N jours.
+    stable : les N dernières versions de chaque paquet."""
+    c = conf()
+    apply = "--apply" in argv or c["purge_apply"]
+    now = time.time()
+    victims = []
+    for channel in ("testing", "stable"):
+        groups = {}
+        for r in published_records(channel):
+            groups.setdefault((r["package"], str(r["fedora"])), []).append(r)
+        for (pkg, rel), recs in groups.items():
+            recs.sort(key=lambda r: r["published_at"])
+            if channel == "testing":
+                old = [r for r in recs[:-1] if now - r["published_at"] > c["testing_days"] * 86400]
+            else:
+                old = recs[:-c["stable_keep"]] if len(recs) > c["stable_keep"] else []
+            victims += [(channel, rel, r) for r in old]
+    if not victims:
+        print("Rien à supprimer.")
+        return
+    report = "\n".join(f"{ch}/{rel} : {srpm_nevr(r)} ({len(r['files'])} fichiers)" for ch, rel, r in victims)
+    if not apply:
+        print("À supprimer (simulation, rien n'est fait) :\n" + report)
+        notify("conservation : paquets à supprimer (simulation)",
+               "La purge automatique est en simulation (purge_apply = false).\n\n" + report)
+        return
+    lk = lock("repo")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    touched = set()
+    for ch, rel, r in victims:
+        trash = REPO / ch / rel / ".trash" / stamp
+        for f in r["files"]:
+            src = REPO / f
+            if src.exists():
+                dst = trash / f
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src, dst)
+        touched.add((ch, rel))
+        r["purged_at"] = int(now)
+        write_json(STATE / ("published" if ch == "testing" else "stable") / f"{r['id']}.json", r)
+    for ch, rel in sorted(touched):
+        subprocess.run([str(LIBEXEC / "repo-meta.sh"), ch, rel, "--locked"], check=True, env=sub_env())
+    # Les fichiers retirés des métadonnées restent 2 jours (clients aux métadonnées en cache).
+    for t in REPO.glob("*/*/.trash/*"):
+        if now - t.stat().st_mtime > 2 * 86400:
+            shutil.rmtree(t)
+    lk.close()
+    print("Supprimé :\n" + report)
+    cmd_page([])
+
+
+def cmd_purge_local(argv):
+    c = conf()
+    now = time.time()
+    for d in LOGS.iterdir() if LOGS.exists() else []:
+        if now - d.stat().st_mtime > c["logs_days"] * 86400:
+            shutil.rmtree(d, ignore_errors=True)
+    for d in STAGING.iterdir() if STAGING.exists() else []:
+        if (STATE / "published" / f"{d.name}.json").exists() and now - d.stat().st_mtime > 3600:
+            shutil.rmtree(d, ignore_errors=True)
+        elif (STATE / "publish-failed" / d.name).exists() and now - d.stat().st_mtime > 7 * 86400:
+            shutil.rmtree(d, ignore_errors=True)
+    for p in (STATE / "builds").glob("*.json"):
+        if now - p.stat().st_mtime > c["logs_days"] * 86400:
+            p.unlink(missing_ok=True)
+    for p in (QUEUE / "uploads").iterdir():
+        if now - p.stat().st_mtime > 7 * 86400:
+            p.unlink(missing_ok=True)
+    # Images de compilation de plus d'un jour (une compilation en cours garde la sienne).
+    out = subprocess.run(["podman", "images", "--format", "{{.Repository}}:{{.Tag}} {{.CreatedAt}}",
+                          "--filter", "reference=localhost/arrera-build-*"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        ref = line.split()[0]
+        r = subprocess.run(["podman", "image", "inspect", "-f", "{{.Created.Unix}}", ref],
+                           capture_output=True, text=True).stdout.strip()
+        if r.isdigit() and now - int(r) > 86400:
+            subprocess.run(["podman", "rmi", "-f", ref], capture_output=True)
+    subprocess.run(["podman", "image", "prune", "-f"], capture_output=True)
+
+
+def cmd_diskcheck(argv):
+    c = conf()
+    marker = STATE / "sync" / "disk-alert"
+    msgs = []
+    for p in ("/", str(ROOT)):
+        u = shutil.disk_usage(p)
+        pct = 100 * u.used / u.total
+        if pct >= c["disk_alert_percent"]:
+            msgs.append(f"{p} : {pct:.0f} % utilisé, {u.free / 2**30:.1f} Go libres")
+    if msgs and (not marker.exists() or time.time() - marker.stat().st_mtime > 86400):
+        notify("disque presque plein", "\n".join(msgs))
+        marker.touch()
+
+
+COMMANDS = {"server": cmd_server, "worker": cmd_worker, "sync": cmd_sync,
+            "publish-pending": cmd_publish_pending, "promote": cmd_promote, "page": cmd_page,
+            "purge-repo": cmd_purge_repo, "purge-local": cmd_purge_local, "diskcheck": cmd_diskcheck}
+
+def sub_env():
+    return dict(os.environ, ARRERA_REPO=str(REPO), ARRERA_STATE=str(STATE), ARRERA_STAGING=str(STAGING))
+
+
+def fix_env():
+    """HOME et session utilisateur du compte courant (sudo, systemd) : Podman sans root
+    en a besoin, et les verrous sont dans HOME."""
+    import pwd
+    pw = pwd.getpwuid(os.getuid())
+    os.environ["HOME"] = pw.pw_dir
+    run = f"/run/user/{pw.pw_uid}"
+    if os.path.isdir(run):
+        os.environ["XDG_RUNTIME_DIR"] = run
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={run}/bus"
+    os.chdir(pw.pw_dir if os.access(pw.pw_dir, os.X_OK) else "/")
+
+
+if __name__ == "__main__":
+    fix_env()
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        fail("sous-commandes : " + ", ".join(COMMANDS))
+    COMMANDS[sys.argv[1]](sys.argv[2:])

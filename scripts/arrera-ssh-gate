@@ -1,0 +1,19 @@
+#!/usr/bin/python3 -I
+"""Shell de connexion des comptes arrera-build et arrera-promote.
+
+sshd lance « <shell> -c <commande imposée> ». Ce programme ignore ce texte et lance
+uniquement le serveur arrera-repo avec le rôle déduit du nom du compte : même si la
+commande imposée de authorized_keys était absente ou modifiée, aucun terminal ni
+aucune autre commande n'est possible. Les arguments de l'utilisateur arrivent par
+SSH_ORIGINAL_COMMAND et sont validés par arrera-ops.
+"""
+import os, pwd, sys
+
+ROLES = {"arrera-build": "build", "arrera-promote": "promote"}
+user = pwd.getpwuid(os.getuid()).pw_name
+role = ROLES.get(user)
+if role is None or "SSH_CONNECTION" not in os.environ:
+    print("Accès refusé.", file=sys.stderr)
+    sys.exit(1)
+os.execv("/usr/local/libexec/arrera/arrera-ops",
+         ["/usr/local/libexec/arrera/arrera-ops", "server", role])
