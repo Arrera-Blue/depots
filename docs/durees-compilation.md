@@ -25,3 +25,11 @@ et les autres conteneurs). Fedora 44. L'aarch64 est émulé par QEMU (user-mode)
 18 noarch (environ 1 à 2 min chacun) + 4 natifs (abpm, blue-hub, et les 2 control-center).
 Hors control-center : environ 1 h. Avec les control-center : plusieurs heures, la nuit.
 À mesurer précisément quand les control-center seront compilés.
+
+## aarch64 sur GitHub Actions (machine ARM native)
+
+Mesuré le 27/12/2026, après le passage de l'ARM sur GitHub (`docs/compilation-arm-github.md`).
+
+| Paquet | x86_64 (VPS) | aarch64 GitHub, compilation seule | aarch64, attente comprise (lancement, file, vérifications) | Total | Avant (QEMU) |
+|---|---|---|---|---|---|
+| abpm | 26 s | 89 s (dépendances comprises) | 159 s | 241 s (4 min) | 903 s (15 min) |
