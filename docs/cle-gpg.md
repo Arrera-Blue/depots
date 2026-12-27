@@ -78,8 +78,10 @@ gpgconf --homedir "$T" --kill gpg-agent; rm -rf "$T"
 
 ## 3. Copier vers le VPS (par Tailscale)
 
+Remplace `<IP_VPS>` par l'adresse Tailscale du VPS (`tailscale ip -4` sur le VPS).
+
 ```bash
-scp arrera-signing-subkey.asc RPM-GPG-KEY-arrera almalinux@100.106.251.55:/tmp/
+scp arrera-signing-subkey.asc RPM-GPG-KEY-arrera almalinux@<IP_VPS>:/tmp/
 shred -u arrera-signing-subkey.asc      # ne garder aucune copie sur le PC (Mac : rm)
 ```
 
