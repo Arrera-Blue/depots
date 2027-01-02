@@ -484,13 +484,20 @@ def git(*a, check=True):
     return subprocess.run(["git", "-C", str(GIT), *a], check=check, capture_output=True, text=True).stdout.strip()
 
 
-def spec_info(meta):
+def source_commit(meta, rel):
+    """Commit à compiler pour une version de Fedora : [source.f<rel>] sinon [source]."""
+    s = meta.get("source", {})
+    return str(s.get(f"f{rel}", {}).get("commit", s.get("commit", "")))
+
+
+def spec_info(meta, rel):
     """Nom, sous-paquets et BuildRequires du .spec au commit indiqué (lecture sur GitHub)."""
     s = meta["source"]
+    commit = source_commit(meta, rel)
     m = re.fullmatch(r"https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(\.git)?", s["git"])
-    if not m or not re.fullmatch(r"[0-9a-f]{40}", s["commit"]) or ".." in s["spec"]:
+    if not m or not re.fullmatch(r"[0-9a-f]{40}", commit) or ".." in s["spec"]:
         return None
-    url = f"https://raw.githubusercontent.com/{m[1]}/{m[2]}/{s['commit']}/{s['spec']}"
+    url = f"https://raw.githubusercontent.com/{m[1]}/{m[2]}/{commit}/{s['spec']}"
     try:
         txt = urllib.request.urlopen(url, timeout=30).read(2_000_000).decode(errors="replace")
     except OSError:
@@ -529,15 +536,29 @@ def cmd_sync(argv):
     git("reset", "-q", "--hard", new)       # copie de travail lue par les compilations
     if not old:
         print(f"première synchronisation : {new} (rien n'est compilé)")
-    rel = c["default_release"]
-    infos = {}
+    metas = {}
     for pkg in changed:
         try:
-            meta = tomllib.loads((GIT / "packages" / pkg / "meta.toml").read_text())
+            metas[pkg] = tomllib.loads((GIT / "packages" / pkg / "meta.toml").read_text())
         except (OSError, ValueError) as e:
             notify(f"meta.toml illisible : {pkg}", str(e))
-            continue
-        infos[pkg] = spec_info(meta) or {"provides": set(), "buildrequires": set()}
+    for rel in c["releases"]:
+        sync_release(rel, metas, old, new)
+    head_file.write_text(new + "\n")
+
+
+def sync_release(rel, metas, old, new):
+    """Met en file, pour une version de Fedora, les paquets dont le commit a changé."""
+    infos = {}
+    for pkg, meta in metas.items():
+        before = git("show", f"{old}:packages/{pkg}/meta.toml", check=False)
+        try:
+            prev = source_commit(tomllib.loads(before), rel) if before else ""
+        except ValueError:
+            prev = ""
+        if source_commit(meta, rel) == prev:
+            continue                        # ex. seul [source.f46] a changé : rien pour la 44
+        infos[pkg] = spec_info(meta, rel) or {"provides": set(), "buildrequires": set()}
     # Ordre des dépendances (entre paquets du même lot) : tri topologique.
     deps = {p: {q for q in infos if q != p and infos[p]["buildrequires"] & infos[q]["provides"]}
             for p in infos}
@@ -561,7 +582,6 @@ def cmd_sync(argv):
         ids[p] = enqueue(p, rel, after=[ids[q] for q in deps[p] if q in ids], by=f"git {new[:12]}")
         print(f"en file : {ids[p]}" + (f" (après {', '.join(ids[q] for q in deps[p] if q in ids)})" if deps[p] else ""))
         time.sleep(1)           # identifiants distincts
-    head_file.write_text(new + "\n")
 
 
 # ----------------------------------------------------------------- publication (signer)

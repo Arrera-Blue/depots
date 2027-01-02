@@ -88,8 +88,14 @@ Les conteneurs de compilation activent le dépôt testing d'Arrera, avec signatu
 vérifiées : un paquet peut dépendre, à la compilation, d'un autre paquet Arrera déjà
 publié.
 
+`arrera-sync` compile un paquet pour chaque version de Fedora de `releases` dont le
+commit a changé : celui de `[source.f<version>]` s'il existe, sinon celui de `[source]`.
+Une modification qui ne touche pas au commit (catégorie, commentaire) ne compile rien.
+Ajouter une version à `releases` ne recompile pas les paquets existants : lancez-les avec
+`arrera-repo build --git <paquet> --release <version>`.
+
 Quand un commit modifie plusieurs paquets, `arrera-sync` lit les `BuildRequires` de leurs
-`.spec` (au commit indiqué) et les compile dans l'ordre. Un paquet attend que ses
+`.spec` (au commit de cette version) et les compile dans l'ordre. Un paquet attend que ses
 dépendances soient **publiées** dans testing, et échoue si l'une d'elles échoue.
 
 ## Conservation

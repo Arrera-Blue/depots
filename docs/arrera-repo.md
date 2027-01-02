@@ -81,6 +81,7 @@ Options de `build` :
 
 ## Sans arrera-repo : par Git
 
-Un commit sur `main` qui modifie `packages/<paquet>/meta.toml` lance la compilation tout
-seul, en 5 minutes au plus, puis publie dans testing. Si plusieurs paquets changent dans
-le même commit, ils sont compilés dans l'ordre de leurs dépendances de compilation.
+Un commit sur `main` qui change le commit d'un `packages/<paquet>/meta.toml` lance la
+compilation tout seul (seulement pour les versions de Fedora concernées), en 5 minutes
+au plus, puis publie dans testing. Si plusieurs paquets changent dans le même commit, ils
+sont compilés dans l'ordre de leurs dépendances de compilation.
