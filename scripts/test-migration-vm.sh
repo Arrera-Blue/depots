@@ -63,7 +63,11 @@ echo "Paquets installés depuis COPR : $n_copr"
 rpm -qa --qf '%{VENDOR}|%{NAME}-%{VERSION}-%{RELEASE}\n' | grep -iE 'copr|^arrera' | sort
 [[ -d /usr/share/dnf5/vendors.d ]] && info "vendors.d existe déjà (règles de fournisseur lues par ce dnf5)" \
     || info "vendors.d absent avant arrera-repos"
-(( n_copr > 0 )) || ko "aucun paquet COPR : le test de migration n'a pas de sens sur cette machine"
+if (( n_copr == 0 )); then
+    ko "aucun paquet COPR : le test de migration n'a pas de sens sur cette machine"
+    echo "Arrêt : restaure l'instantané pris AVANT toute migration (paquets encore fournis par COPR), puis relance."
+    exit 1
+fi
 
 titre "1. Installation d'arrera-repos depuis testing"
 tmpkey="$(mktemp)"
