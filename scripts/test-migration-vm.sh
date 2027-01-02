@@ -73,14 +73,19 @@ if curl -fsS "$URL/RPM-GPG-KEY-arrera" -o "$tmpkey" && \
 else
     ko "clé absente ou empreinte différente de $FPR : arrêt"; exit 1
 fi
-rm -f "$tmpkey"
-if dnf5 install -y --repofrompath="arrera-t,$URL/testing/44/$ARCH/" --repo=arrera-t \
+# La clé vérifiée sert aussi aux métadonnées : /etc/pki/rpm-gpg/RPM-GPG-KEY-arrera
+# n'existe qu'une fois arrera-repos installé. skip_if_unavailable=0 : une erreur de
+# signature arrête DNF au lieu de faire ignorer le dépôt sans message.
+if dnf5 install -y --refresh --repofrompath="arrera-t,$URL/testing/44/$ARCH/" --repo=arrera-t \
         --setopt=arrera-t.gpgcheck=1 --setopt=arrera-t.repo_gpgcheck=1 \
-        --setopt="arrera-t.gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arrera" arrera-repos; then
+        --setopt=arrera-t.skip_if_unavailable=0 \
+        --setopt="arrera-t.gpgkey=file://$tmpkey" arrera-repos; then
     ok "arrera-repos installé : $(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}, fournisseur %{VENDOR}' arrera-repos)"
 else
-    ko "installation d'arrera-repos impossible (est-il déjà dans testing ?) : arrêt"; exit 1
+    ko "installation d'arrera-repos impossible (détail : grep -i signature /var/log/dnf5.log) : arrêt"
+    rm -f "$tmpkey"; exit 1
 fi
+rm -f "$tmpkey"
 for f in /etc/yum.repos.d/arrera.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-arrera "$RULE"; do
     [[ -s $f ]] && ok "présent : $f" || ko "absent : $f"
 done
