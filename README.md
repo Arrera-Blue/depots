@@ -189,6 +189,26 @@ signature (la clé ne quitte jamais le serveur) → testing → stable (après t
    categorie = ""          # ou "education"
    ```
 
+   Options de `[source]`, toutes facultatives :
+
+   | Option | Usage |
+   |---|---|
+   | `archive = "<nom>"` | Nom de l'archive `Source0` (`<nom>-<version>.tar.gz`) quand ce n'est pas le `Name` du `.spec`. Exemple : les 4 `.spec` d'`arrera-branding` partagent l'archive `arrera-branding`. |
+   | `subprojects = ["<dossier>", …]` | Dossiers ajoutés à l'archive : sous-module Git ou wrap Meson `wrap-git`. Chacun doit être figé par l'empreinte d'un commit (`revision` à 40 caractères dans le wrap) et venir d'une adresse HTTPS. Exemple : `["subprojects/gvc", "subprojects/libgxdp"]` pour les control-center. |
+
+   Pour compiler un autre commit sur une version de Fedora, ajoutez une table
+   `[source.f<version>]`, qui ne contient que `commit`. Les autres versions gardent le
+   `commit` de `[source]` :
+
+   ```toml
+   [source.f46]
+   commit = "<commit pour Fedora 46>"
+   ```
+
+   Seul un changement du commit lance une compilation, et seulement pour les versions
+   concernées : changer `[source.f46]` ne recompile rien pour Fedora 44. Modifier
+   seulement `[affichage]` ne recompile rien.
+
 3. Ouvrez une pull request. Une fois fusionnée dans `main`, le serveur compile le
    paquet et le publie dans `testing`, en 5 minutes au plus et sans autre action.
    Le responsable peut aussi lancer une compilation avec

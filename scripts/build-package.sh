@@ -82,25 +82,52 @@ if [[ $ORIGIN == git ]]; then
 [[ -f "$META" ]] || die "paquet inconnu : $PKG"
 
 # --- Lecture de meta.toml (valeurs vérifiées) ---
-eval "$(python3 -I - "$META" <<'EOF'
+# [source.f<version>] remplace le commit pour une version de Fedora (ex. [source.f46]).
+# archive    : nom de l'archive Source0 si ce n'est pas le Name du .spec (plusieurs .spec
+#              qui partagent une archive, comme arrera-branding).
+# subprojects: dossiers ajoutés à l'archive (sous-module Git ou wrap Meson « wrap-git »),
+#              toujours figés par l'empreinte d'un commit.
+META_VARS="$(python3 -I - "$META" "$REL" <<'EOF'
 import sys, tomllib, re, shlex
 m = tomllib.load(open(sys.argv[1], "rb"))
+rel = sys.argv[2]
 s = m["source"]
+known = {"git", "commit", "spec", "mode", "archive", "subprojects"}
+tables = {k for k, v in s.items() if isinstance(v, dict)}
+for k in tables:
+    if not re.fullmatch(r"f(44|46)", k):
+        sys.exit("meta.toml : table inconnue [source.%s]" % k)
+    if set(s[k]) != {"commit"}:
+        sys.exit("meta.toml : [source.%s] ne peut contenir que commit" % k)
+if set(s) - known - tables:
+    sys.exit("meta.toml : clé inconnue dans [source] : %s" % ", ".join(sorted(set(s) - known - tables)))
+vals = {k: s.get(k, "") for k in ("git", "commit", "spec", "mode", "archive")}
+vals["commit"] = s.get("f" + rel, {}).get("commit", vals["commit"])
 checks = {
-    "git":    r"https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.git",
-    "commit": r"[0-9a-f]{40}",
-    "spec":   r"[A-Za-z0-9._/+-]+\.spec",
-    "mode":   r"git-archive|spectool",
+    "git":     r"https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.git",
+    "commit":  r"[0-9a-f]{40}",
+    "spec":    r"[A-Za-z0-9._/+-]+\.spec",
+    "mode":    r"git-archive|spectool",
+    "archive": r"|[A-Za-z0-9][A-Za-z0-9._+-]{0,99}",
 }
 for k, rx in checks.items():
-    v = str(s.get(k, ""))
+    v = str(vals[k])
     if not re.fullmatch(rx, v) or ".." in v:
         sys.exit("meta.toml : valeur invalide pour %s" % k)
     print("SRC_%s=%s" % (k.upper(), shlex.quote(v)))
+subs = s.get("subprojects", [])
+if not isinstance(subs, list) or any(
+        not isinstance(p, str) or not re.fullmatch(r"[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*", p)
+        or ".." in p.split("/") for p in subs):
+    sys.exit("meta.toml : valeur invalide pour subprojects")
+if subs and vals["mode"] != "git-archive":
+    sys.exit("meta.toml : subprojects demande mode = \"git-archive\"")
+print("SRC_SUBPROJECTS=(%s)" % " ".join(shlex.quote(p) for p in subs))
 EOF
-)"
+)" || die "meta.toml refusé : $META"
+eval "$META_VARS"
 else
-    SRC_GIT=""; SRC_COMMIT=""; SRC_SPEC=""; SRC_MODE="$ORIGIN"
+    SRC_GIT=""; SRC_COMMIT=""; SRC_SPEC=""; SRC_MODE="$ORIGIN"; SRC_ARCHIVE=""; SRC_SUBPROJECTS=()
 fi
 if [[ $MODE == ci && "$SRC_COMMIT" != "$WANT_COMMIT" ]]; then
     die "meta.toml de main ($SRC_COMMIT) différent du commit demandé par le VPS ($WANT_COMMIT)"
@@ -124,7 +151,8 @@ exec > >(tee -a "$LOG/build.log") 2>&1
 
 echo "== Compilation $ID ($MODE)"
 if [[ $ORIGIN == git ]]; then
-    echo "   source : $SRC_GIT @ $SRC_COMMIT ($SRC_SPEC, mode $SRC_MODE)"
+    echo "   source : $SRC_GIT @ $SRC_COMMIT ($SRC_SPEC, mode $SRC_MODE, Fedora $REL)"
+    if [[ -n "$SRC_ARCHIVE" ]]; then echo "   archive : $SRC_ARCHIVE-<version>.tar.gz"; fi
 else
     echo "   source : $ORIGIN, $(basename "$LOCAL_FILE") (ne pourra pas aller dans stable)"
 fi
@@ -142,13 +170,69 @@ fi
 echo "   image  : $IMG"
 
 # --- Récupération des sources ---
+# Sous-projets (meta.toml, subprojects) : chacun est figé par le commit du paquet, soit
+# par le sous-module Git, soit par « revision » dans le wrap Meson. Adresses HTTPS seules.
+subproject_source() {  # $1 = dossier ; affiche « <adresse> <commit> »
+    python3 -I - "$WORK/src" "$1" <<'EOF'
+import sys, re, subprocess, configparser, os
+src, p = sys.argv[1], sys.argv[2]
+def git(*a):
+    return subprocess.run(["git", "-C", src, *a], capture_output=True, text=True).stdout
+url = rev = ""
+tree = git("ls-tree", "HEAD", "--", p).split()
+if len(tree) >= 3 and tree[0] == "160000":              # sous-module Git
+    rev = tree[2]
+    for line in git("config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$").splitlines():
+        key, _, path = line.partition(" ")
+        if path == p:
+            url = git("config", "-f", ".gitmodules", "--get", key[:-len(".path")] + ".url").strip()
+elif os.path.isfile(os.path.join(src, p + ".wrap")):    # wrap Meson
+    w = configparser.ConfigParser(interpolation=None)
+    w.read(os.path.join(src, p + ".wrap"))
+    if not w.has_section("wrap-git"):
+        sys.exit("%s.wrap : seul « wrap-git » est pris en charge" % p)
+    g = w["wrap-git"]
+    if g.get("directory", os.path.basename(p)) != os.path.basename(p):
+        sys.exit("%s.wrap : directory ne correspond pas au dossier" % p)
+    url, rev = g.get("url", ""), g.get("revision", "")
+else:
+    sys.exit("%s : ni sous-module Git, ni wrap Meson" % p)
+if not re.fullmatch(r"[0-9a-f]{40}", rev):
+    sys.exit("%s : pas figé par l'empreinte d'un commit (%s)" % (p, rev or "aucune"))
+if not re.fullmatch(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+)+", url) or ".." in url:
+    sys.exit("%s : adresse refusée (%s)" % (p, url))
+print(url, rev)
+EOF
+}
+
+fetch_subprojects() {
+    local p info url rev dir top
+    top="$(realpath "$WORK/src")"
+    for p in "${SRC_SUBPROJECTS[@]}"; do
+        info="$(subproject_source "$p")" || die "sous-projet refusé : $p"
+        read -r url rev <<< "$info"
+        dir="$WORK/src/$p"
+        # Pas de lien symbolique dans le chemin : on n'écrit que dans la copie de travail.
+        [[ "$(realpath -m "$dir")" == "$top/$p" ]] || die "chemin de sous-projet refusé : $p"
+        if [[ -e "$dir" && -n "$(ls -A "$dir")" ]]; then die "sous-projet déjà présent dans Git : $p"; fi
+        echo "   sous-projet : $p = $url @ $rev"
+        mkdir -p "$dir"
+        git -C "$dir" init -q
+        git -c protocol.allow=never -c protocol.https.allow=always \
+            -C "$dir" fetch -q --depth 1 "$url" "$rev" || die "sous-projet introuvable : $p"
+        git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
+        [[ "$(git -C "$dir" rev-parse HEAD)" == "$rev" ]] || die "commit inattendu pour $p"
+    done
+}
+
 case $ORIGIN in
 git)    # au commit exact
     git -C "$WORK/src" init -q
     git -C "$WORK/src" fetch -q --depth 1 "$SRC_GIT" "$SRC_COMMIT"
     git -C "$WORK/src" -c advice.detachedHead=false checkout -q FETCH_HEAD
     [[ "$(git -C "$WORK/src" rev-parse HEAD)" == "$SRC_COMMIT" ]] || die "commit inattendu"
-    [[ -f "$WORK/src/$SRC_SPEC" ]] || die "spec absent : $SRC_SPEC" ;;
+    [[ -f "$WORK/src/$SRC_SPEC" ]] || die "spec absent : $SRC_SPEC"
+    fetch_subprojects ;;
 local)  # archive tar : extraction sûre (pas de chemin absolu, de .., de lien sortant)
     python3 -I - "$LOCAL_FILE" "$WORK/src" <<'EOF' || die "archive refusée"
 import sys, tarfile
@@ -185,6 +269,7 @@ prepare() {  # $1 = x86_64|aarch64, $2 = srpm|""
         -v "$WORK/src:/src:ro,Z" -v "$WORK/out:/out:Z" "${cachev[@]}" \
         -e SPEC="$SRC_SPEC" -e MODE="$SRC_MODE" -e VENDOR="$VENDOR" -e SRPM="$srpm" \
         -e REL="$REL" -e URL="$ARRERA_REPO_URL" \
+        -e ARCHIVE="$SRC_ARCHIVE" -e SUBS="${SRC_SUBPROJECTS[*]}" \
         "$IMG" bash -euo pipefail -c '
         echo "keepcache=True" >> /etc/dnf/dnf.conf
         printf "%s\n" "[arrera-testing]" "name=Arrera testing" \
@@ -196,9 +281,21 @@ prepare() {  # $1 = x86_64|aarch64, $2 = srpm|""
             mkdir -p /tmp/top/SOURCES /tmp/top/SPECS
             cp "/src/$SPEC" /tmp/top/SPECS/
             N=$(rpmspec -q --srpm --qf "%{name}" "/src/$SPEC"); V=$(rpmspec -q --srpm --qf "%{version}" "/src/$SPEC")
-            if [[ $MODE == git-archive ]]; then
+            N="${ARCHIVE:-$N}"          # archive partagée par plusieurs .spec
+            if [[ $MODE == git-archive && -z $SUBS ]]; then
                 git config --global --add safe.directory /src
                 git -C /src archive --format=tar.gz --prefix="$N-$V/" -o "/tmp/top/SOURCES/$N-$V.tar.gz" HEAD
+            elif [[ $MODE == git-archive ]]; then
+                # Dépôt et sous-projets, chacun au commit figé (fichiers suivis par Git seuls).
+                git config --global --add safe.directory "*"
+                mkdir -p "/tmp/stage/$N-$V"
+                git -C /src archive HEAD | tar -x -C "/tmp/stage/$N-$V"
+                for p in $SUBS; do
+                    mkdir -p "/tmp/stage/$N-$V/$p"
+                    git -C "/src/$p" archive HEAD | tar -x -C "/tmp/stage/$N-$V/$p"
+                done
+                tar -C /tmp/stage --sort=name --owner=0 --group=0 --numeric-owner \
+                    -czf "/tmp/top/SOURCES/$N-$V.tar.gz" "$N-$V"
             fi
             if [[ $MODE == local && ! -e "/src/$N-$V.tar.gz" ]]; then
                 # Dossier local : même archive que « git archive » (contenu du dossier).
