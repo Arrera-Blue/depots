@@ -110,8 +110,15 @@ du responsable.
 
 ## Alertes
 
-Les alertes sont des e-mails envoyés à `mail_to` par le serveur mail du VPS (SMTP local,
-port 25, simple client). Elles signalent :
+Les alertes sont des e-mails envoyés à `mail_to` par le serveur mail du VPS, depuis le
+compte d'envoi `depot@arrera-software.fr` : port 587, STARTTLS avec certificat vérifié,
+authentification. Le serveur ne relaie vers l'extérieur (Gmail…) que les envois
+authentifiés, qui sont aussi signés DKIM. Le mot de passe du compte est dans
+`/etc/arrera/smtp-pass` (640 root:arrera-mail : lisible par builder et signer, pas par les
+comptes SSH). `sudo -u builder /usr/local/libexec/arrera/arrera-ops test-mail` envoie une
+alerte de test.
+
+Elles signalent :
 - une compilation en échec ;
 - une publication refusée ;
 - un `meta.toml` illisible ;

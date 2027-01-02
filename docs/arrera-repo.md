@@ -7,7 +7,10 @@ Il fonctionne sur macOS et sur Linux, avec seulement `bash`, `ssh` et `tar`.
 
 ## Installation
 
-### 1. Créer les deux clés SSH (une seule fois)
+### 1. Créer les deux clés SSH (une fois par poste)
+
+Chaque poste (Mac, PC, VM…) a ses propres clés : on peut ainsi retirer un poste perdu
+sans toucher aux autres.
 
 ```bash
 ssh-keygen -t ed25519 -f ~/.ssh/arrera-build   -C "arrera-repo build"
@@ -16,16 +19,22 @@ ssh-keygen -t ed25519 -f ~/.ssh/arrera-promote -C "arrera-repo promote"
 
 Mettez une phrase de passe, au moins sur la clé de promotion, car c'est elle qui publie
 dans stable. Sur macOS, `ssh-add --apple-use-keychain ~/.ssh/arrera-build` évite de la
-retaper.
+retaper. Un poste qui n'a pas à promouvoir (une VM de compilation, par exemple) n'a
+besoin que de la clé `arrera-build`.
 
 Envoyez ensuite les **clés publiques** (`~/.ssh/arrera-build.pub` et
-`~/.ssh/arrera-promote.pub`) à l'administrateur du VPS, qui les installe avec :
+`~/.ssh/arrera-promote.pub`) à l'administrateur du VPS, avec le nom du poste. Il les
+installe avec :
 
 ```bash
-sudo scripts/deploy.sh --keys arrera-build.pub arrera-promote.pub
+sudo scripts/deploy.sh --add-key build   mac arrera-build.pub
+sudo scripts/deploy.sh --add-key promote mac arrera-promote.pub
+sudo scripts/deploy.sh --list-keys                 # postes autorisés
+sudo scripts/deploy.sh --remove-key build mac      # retirer un poste
 ```
 
-Les clés privées ne quittent jamais le poste.
+Les clés privées ne quittent jamais le poste. Le VPS refuse qu'une même clé serve aux
+deux rôles.
 
 ### 2. Installer l'outil
 

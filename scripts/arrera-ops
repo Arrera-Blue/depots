@@ -8,6 +8,7 @@ Une sous-commande par rôle ; chacune tourne sous le compte indiqué :
   sync                     builder : suit Git, met en file les paquets modifiés
   purge-local              builder : journaux, zone d'attente, images Podman
   diskcheck                builder : alerte si le disque est presque plein
+  test-mail                envoie une alerte de test
   publish-pending          signer  : signe et publie dans testing ce qui attend
   promote <paquet> <ver> [id]  signer (via sudo depuis arrera-promote) : testing -> stable
   page                     signer  : page web statique du dépôt
@@ -16,7 +17,7 @@ Une sous-commande par rôle ; chacune tourne sous le compte indiqué :
 Aucun texte reçu n'est exécuté : tout argument est validé par une expression régulière
 ou une liste fermée, et les programmes sont appelés sans shell.
 """
-import fcntl, html, json, os, re, shlex, shutil, signal, smtplib, subprocess, sys, time
+import email.utils, fcntl, html, json, os, re, shlex, shutil, signal, smtplib, ssl, subprocess, sys, time
 import tomllib, urllib.request
 from email.message import EmailMessage
 from pathlib import Path
@@ -37,7 +38,8 @@ TERMINAL = {"published", "failed", "cancelled", "publish-failed"}
 
 def conf():
     c = {"default_release": 44, "releases": [44], "mail_to": "", "mail_from": "",
-         "smtp_host": "127.0.0.1", "smtp_port": 25, "disk_alert_percent": 85,
+         "smtp_host": "mail.arrera-software.fr", "smtp_port": 587, "smtp_user": "",
+         "smtp_pass_file": "/etc/arrera/smtp-pass", "disk_alert_percent": 85,
          "testing_days": 30, "stable_keep": 3, "logs_days": 90, "purge_apply": False,
          "repo_url": "https://repos.arrera-software.fr"}
     if CONF_FILE.exists():
@@ -66,21 +68,33 @@ def write_json(p, data, mode=0o644):
 
 
 def notify(subject, body):
-    """E-mail d'alerte, via le serveur mail du VPS (simple client SMTP)."""
+    """E-mail d'alerte, envoyé par le serveur mail du VPS.
+
+    Avec smtp_user : port 587, STARTTLS (certificat vérifié) et authentification ; le
+    message est alors signé DKIM et peut partir vers l'extérieur. Sans smtp_user : SMTP
+    simple, accepté seulement pour les adresses du domaine."""
     c = conf()
     print(f"ALERTE : {subject}", file=sys.stderr)
     if not c["mail_to"]:
-        return
+        return False
     m = EmailMessage()
     m["Subject"] = f"[depot Arrera] {subject}"
     m["From"] = c["mail_from"] or c["mail_to"]
     m["To"] = c["mail_to"]
+    m["Date"] = email.utils.formatdate(localtime=True)
+    m["Message-ID"] = email.utils.make_msgid(domain=(c["mail_from"] or "x@localhost").split("@")[-1])
     m.set_content(body)
     try:
         with smtplib.SMTP(c["smtp_host"], c["smtp_port"], timeout=30) as s:
+            if c["smtp_user"]:
+                s.starttls(context=ssl.create_default_context())
+                pw = Path(c["smtp_pass_file"]).read_text().strip()
+                s.login(c["smtp_user"], pw)
             s.send_message(m)
+        return True
     except (OSError, smtplib.SMTPException) as e:
-        print(f"envoi de l'alerte impossible : {e}", file=sys.stderr)
+        print(f"envoi de l'alerte impossible : {type(e).__name__}: {e}", file=sys.stderr)
+        return False
 
 
 def tail(p, n=60):
@@ -823,6 +837,12 @@ def cmd_purge_local(argv):
     subprocess.run(["podman", "image", "prune", "-f"], capture_output=True)
 
 
+def cmd_test_mail(argv):
+    ok = notify("test", "Alerte de test du dépôt Arrera : l'envoi fonctionne.")
+    print("envoyé" if ok else "non envoyé (voir ci-dessus)")
+    return 0 if ok else 1
+
+
 def cmd_diskcheck(argv):
     c = conf()
     marker = STATE / "sync" / "disk-alert"
@@ -839,7 +859,8 @@ def cmd_diskcheck(argv):
 
 COMMANDS = {"server": cmd_server, "worker": cmd_worker, "sync": cmd_sync,
             "publish-pending": cmd_publish_pending, "promote": cmd_promote, "page": cmd_page,
-            "purge-repo": cmd_purge_repo, "purge-local": cmd_purge_local, "diskcheck": cmd_diskcheck}
+            "purge-repo": cmd_purge_repo, "purge-local": cmd_purge_local, "diskcheck": cmd_diskcheck,
+            "test-mail": cmd_test_mail}
 
 def sub_env():
     return dict(os.environ, ARRERA_REPO=str(REPO), ARRERA_STATE=str(STATE), ARRERA_STAGING=str(STAGING))
@@ -862,4 +883,5 @@ if __name__ == "__main__":
     fix_env()
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
         fail("sous-commandes : " + ", ".join(COMMANDS))
-    COMMANDS[sys.argv[1]](sys.argv[2:])
+    rc = COMMANDS[sys.argv[1]](sys.argv[2:])
+    sys.exit(rc if isinstance(rc, int) else 0)
