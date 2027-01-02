@@ -63,7 +63,11 @@ echo "Paquets installés depuis COPR : $n_copr"
 rpm -qa --qf '%{VENDOR}|%{NAME}-%{VERSION}-%{RELEASE}\n' | grep -iE 'copr|^arrera' | sort
 [[ -d /usr/share/dnf5/vendors.d ]] && info "vendors.d existe déjà (règles de fournisseur lues par ce dnf5)" \
     || info "vendors.d absent avant arrera-repos"
-(( n_copr > 0 )) || ko "aucun paquet COPR : le test de migration n'a pas de sens sur cette machine"
+if (( n_copr == 0 )); then
+    ko "aucun paquet COPR : le test de migration n'a pas de sens sur cette machine"
+    echo "Arrêt : restaure l'instantané pris AVANT toute migration (paquets encore fournis par COPR), puis relance."
+    exit 1
+fi
 
 titre "1. Installation d'arrera-repos depuis testing"
 tmpkey="$(mktemp)"
@@ -73,20 +77,27 @@ if curl -fsS "$URL/RPM-GPG-KEY-arrera" -o "$tmpkey" && \
 else
     ko "clé absente ou empreinte différente de $FPR : arrêt"; exit 1
 fi
-rm -f "$tmpkey"
-if dnf5 install -y --repofrompath="arrera-t,$URL/testing/44/$ARCH/" --repo=arrera-t \
+# La clé vérifiée sert aussi aux métadonnées : /etc/pki/rpm-gpg/RPM-GPG-KEY-arrera
+# n'existe qu'une fois arrera-repos installé. skip_if_unavailable=0 : une erreur de
+# signature arrête DNF au lieu de faire ignorer le dépôt sans message.
+if dnf5 install -y --refresh --repofrompath="arrera-t,$URL/testing/44/$ARCH/" --repo=arrera-t \
         --setopt=arrera-t.gpgcheck=1 --setopt=arrera-t.repo_gpgcheck=1 \
-        --setopt="arrera-t.gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arrera" arrera-repos; then
+        --setopt=arrera-t.skip_if_unavailable=0 \
+        --setopt="arrera-t.gpgkey=file://$tmpkey" arrera-repos; then
     ok "arrera-repos installé : $(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}, fournisseur %{VENDOR}' arrera-repos)"
 else
-    ko "installation d'arrera-repos impossible (est-il déjà dans testing ?) : arrêt"; exit 1
+    ko "installation d'arrera-repos impossible (détail : grep -i signature /var/log/dnf5.log) : arrêt"
+    rm -f "$tmpkey"; exit 1
 fi
+rm -f "$tmpkey"
 for f in /etc/yum.repos.d/arrera.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-arrera "$RULE"; do
     [[ -s $f ]] && ok "présent : $f" || ko "absent : $f"
 done
 grep -qE '^gpgcheck=0|^repo_gpgcheck=0' /etc/yum.repos.d/arrera.repo && ko "arrera.repo désactive une vérification de signature" \
     || ok "arrera.repo : gpgcheck et repo_gpgcheck partout"
-if dnf5 makecache --repo=arrera-blue >/dev/null 2>&1; then
+# -y : DNF importe la clé pour chaque dépôt à sa première utilisation (sinon il pose une
+# question, invisible ici). La clé est celle d'arrera-repos, empreinte vérifiée plus haut.
+if dnf5 makecache -y --refresh --repo=arrera-blue >/dev/null 2>&1; then
     ok "canal stable joignable (arrera-blue)"
 else
     ko "canal stable injoignable : lancer « repo-meta.sh stable 44 --init » sur le VPS AVANT toute livraison"
@@ -97,6 +108,10 @@ fi
 # Le test utilise testing (stable est encore vide)
 mkdir -p "$(dirname "$OVR")"
 printf '[arrera-testing]\nenabled=1\n' >> "$OVR"
+# Clé importée pour arrera-testing maintenant : plus tard, --assumeno la refuserait et
+# DNF ignorerait le dépôt, ce qui fausserait l'étape 2.
+if dnf5 makecache -y --refresh --repo=arrera-testing; then ok "arrera-testing chargé, signature des métadonnées vérifiée"
+else ko "arrera-testing ne se charge pas : arrêt"; exit 1; fi
 
 titre "2. Fedora 46 simulée, SANS la règle de fournisseur"
 mkdir -p "$(dirname "$SIM")"
