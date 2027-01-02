@@ -91,7 +91,9 @@ for f in /etc/yum.repos.d/arrera.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-arrera "$RULE
 done
 grep -qE '^gpgcheck=0|^repo_gpgcheck=0' /etc/yum.repos.d/arrera.repo && ko "arrera.repo désactive une vérification de signature" \
     || ok "arrera.repo : gpgcheck et repo_gpgcheck partout"
-if dnf5 makecache --repo=arrera-blue >/dev/null 2>&1; then
+# -y : DNF importe la clé pour chaque dépôt à sa première utilisation (sinon il pose une
+# question, invisible ici). La clé est celle d'arrera-repos, empreinte vérifiée plus haut.
+if dnf5 makecache -y --refresh --repo=arrera-blue >/dev/null 2>&1; then
     ok "canal stable joignable (arrera-blue)"
 else
     ko "canal stable injoignable : lancer « repo-meta.sh stable 44 --init » sur le VPS AVANT toute livraison"
@@ -102,6 +104,10 @@ fi
 # Le test utilise testing (stable est encore vide)
 mkdir -p "$(dirname "$OVR")"
 printf '[arrera-testing]\nenabled=1\n' >> "$OVR"
+# Clé importée pour arrera-testing maintenant : plus tard, --assumeno la refuserait et
+# DNF ignorerait le dépôt, ce qui fausserait l'étape 2.
+if dnf5 makecache -y --refresh --repo=arrera-testing; then ok "arrera-testing chargé, signature des métadonnées vérifiée"
+else ko "arrera-testing ne se charge pas : arrêt"; exit 1; fi
 
 titre "2. Fedora 46 simulée, SANS la règle de fournisseur"
 mkdir -p "$(dirname "$SIM")"
