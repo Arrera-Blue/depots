@@ -1,0 +1,10 @@
+# Extension GNOME Arrera Desktop : dock, barre, menu (noarch)
+
+[source]
+git    = "https://github.com/Arrera-Blue/arrera-desktop-linux.arrera-software.fr.git"
+commit = "47a80f49b3694f0da379ec3870142a0b3a510311"   # 02/01/2027, version 2026.5-2
+spec   = "gnome-shell-extension-arrera-desktop.spec"
+mode   = "git-archive"
+
+[affichage]
+categorie = ""

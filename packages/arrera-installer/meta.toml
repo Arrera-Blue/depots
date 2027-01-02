@@ -1,0 +1,10 @@
+# Installateur Calamares et kiosque des 4 éditions (noarch)
+
+[source]
+git    = "https://github.com/Arrera-Blue/arrera-installer.git"
+commit = "de144397c94c6f63ac6ed2141a87b1090f9dca45"   # 02/01/2027, version 2026.beta.1-35
+spec   = "rpm/arrera-installer.spec"
+mode   = "git-archive"
+
+[affichage]
+categorie = ""

@@ -1,13 +1,10 @@
-# Description du paquet pour le dépôt Arrera.
-# Le .spec reste dans le dépôt du projet ; ce fichier dit quoi compiler.
+# Fonds d'écran d'Arrera Blue (noarch)
 
 [source]
 git    = "https://github.com/Arrera-Blue/arrera-wallpapers.git"
-commit = "b487f57a4b360c0bb8784cb48685dbe9d90a17af"   # master du 14/12/2026 ; remplacer par un tag quand il existera
+commit = "ad7f598eaf7fd55bd86d3ca704cb12a3bce1a1bc"   # 02/01/2027, version 2026.beta.1-4
 spec   = "arrera-wallpapers.spec"
-# git-archive : Source0 = archive <nom>-<version>.tar.gz du dépôt au commit indiqué
-# spectool    : sources distantes déclarées dans le .spec (Source0: https://...)
 mode   = "git-archive"
 
 [affichage]
-categorie = ""   # "education" pour afficher le label Éducatif
+categorie = ""

@@ -170,6 +170,7 @@ signature (la clé ne quitte jamais le serveur) → testing → stable (après t
 | `docs/cle-gpg.md` | création et gestion de la clé de signature |
 | `docs/compilation-arm-github.md` | fonctionnement et sécurité de la compilation ARM sur GitHub |
 | `docs/durees-compilation.md` | durées de compilation mesurées |
+| `docs/tests-migration.md`, `scripts/test-migration-vm.sh` | test en VM de la migration depuis COPR, règles de Fedora 46 simulées |
 
 ## Ajouter ou mettre à jour un paquet
 

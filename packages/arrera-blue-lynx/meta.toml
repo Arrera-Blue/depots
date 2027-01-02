@@ -1,0 +1,10 @@
+# Assistant de premier démarrage (noarch, Python)
+
+[source]
+git    = "https://github.com/Arrera-Blue/arrera-blue-lynx.git"
+commit = "6260d3f29fbcd8786045b5baf63e210bdd105aa8"   # 02/01/2027, version 2026.1.0-12
+spec   = "arrera-blue-lynx.spec"
+mode   = "git-archive"
+
+[affichage]
+categorie = ""

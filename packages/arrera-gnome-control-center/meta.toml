@@ -1,0 +1,11 @@
+# Centre de contrôle Arrera, Home et Enterprise (natif)
+
+[source]
+git    = "https://github.com/Arrera-Blue/gnome-control-center.git"
+commit = "e648da693a1d06cdd37af7e59c35d5657a6854bb"   # 02/01/2027, version 5:50.5-2026.beta.7
+spec   = "arrera-gnome-control-center.spec"
+mode   = "git-archive"
+subprojects = ["subprojects/gvc", "subprojects/libgxdp"]   # sous-module et wrap Meson, figés
+
+[affichage]
+categorie = ""

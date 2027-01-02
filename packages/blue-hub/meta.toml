@@ -2,7 +2,7 @@
 
 [source]
 git    = "https://github.com/Arrera-Blue/blue-hub.git"
-commit = "24c41935cc917f46611bfa99813542cad39d46d9"   # 20/12/2026, version 2026.2.7-1
+commit = "7696043107e40b9c7ed6ee21e08a729e849f0ac9"   # 02/01/2027, version 2026.2.7-2
 spec   = "blue-hub.spec"
 mode   = "git-archive"
 
