@@ -1,7 +1,7 @@
 #!/bin/bash
 # Régénère les métadonnées signées d'un canal, de façon atomique. Compte "signer".
 #
-#   repo-meta.sh <testing|stable> <44|46> [--locked]
+#   repo-meta.sh <testing|stable> <44|46> [--locked] [--init]
 #
 # Pour chaque dépôt (x86_64, aarch64, source, debug/x86_64, debug/aarch64) :
 #   1. createrepo_c + signature de repomd.xml dans un conteneur sans réseau ;
@@ -11,13 +11,23 @@
 #   3. "repodata" est un lien symbolique, remplacé par un seul rename() : un client voit
 #      l'ancien jeu complet ou le nouveau jeu complet, jamais un mélange.
 # --locked : l'appelant détient déjà le verrou du dépôt.
+# --init   : crée les dossiers absents, pour publier un canal vide mais signé (un client
+#            qui active le canal doit trouver des métadonnées, même sans paquet).
 set -euo pipefail
 source "$(dirname "$(realpath "$0")")/signer-lib.sh"
 
 CH="${1:-}"; REL="${2:-}"
 [[ "$CH" =~ ^(testing|stable)$ ]] || die "canal invalide"
 [[ "$REL" =~ ^(44|46)$ ]] || die "version invalide"
-[[ "${3:-}" == --locked ]] || repo_lock
+LOCKED=false; INIT=false
+for a in "${@:3}"; do
+    case "$a" in
+        --locked) LOCKED=true ;;
+        --init)   INIT=true ;;
+        *) die "option inconnue : $a" ;;
+    esac
+done
+$LOCKED || repo_lock
 load_key
 
 WORK="$(mktemp -d "${HOME}/meta.XXXXXX")"
@@ -26,6 +36,9 @@ tools_image "$REL" "$WORK"
 
 for sub in x86_64 aarch64 source debug/x86_64 debug/aarch64; do
     dir="$ARRERA_REPO/$CH/$REL/$sub"
+    if $INIT && [[ ! -d "$dir/Packages" ]]; then
+        mkdir -p "$dir/Packages"; chmod u=rwx,go=rx "$dir" "$dir/Packages"
+    fi
     [[ -d "$dir/Packages" ]] || continue
     meta="$WORK/meta-${sub//\//-}"; mkdir -p "$meta"
     # Dépôt publié monté en lecture seule SANS réétiquetage SELinux (sinon Nginx ne

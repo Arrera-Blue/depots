@@ -1,0 +1,11 @@
+# Identité visuelle, édition enterprise (noarch)
+
+[source]
+git    = "https://github.com/Arrera-Blue/arrera-branding.git"
+commit = "b310f2fa117bb8af520dfb48f83db5c135c403e6"   # 02/01/2027, version 2026.beta.1-9
+spec   = "rpm/arrera-branding-enterprise.spec"
+mode   = "git-archive"
+archive = "arrera-branding"   # archive commune aux 4 éditions
+
+[affichage]
+categorie = ""

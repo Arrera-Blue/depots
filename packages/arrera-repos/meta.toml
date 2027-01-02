@@ -1,0 +1,11 @@
+# Configuration du dépôt Arrera (noarch). Les sources sont dans ce dépôt Git :
+# le commit doit contenir packages/arrera-repos/ dans l'état à compiler.
+
+[source]
+git    = "https://github.com/Arrera-Blue/depots.git"
+commit = "1d33b3d25ed7dde6681785f17a64cf9bc0670b8f"   # 02/01/2027, version 1.0-1
+spec   = "packages/arrera-repos/arrera-repos.spec"
+mode   = "git-archive"
+
+[affichage]
+categorie = ""

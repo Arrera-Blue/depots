@@ -2,7 +2,7 @@
 
 [source]
 git    = "https://github.com/Arrera-Blue/Arrera-Blue-Package-Manager.git"
-commit = "99159671229e232e11361457594e5d03458156f8"   # 20/12/2026, version 2026.1.13-1
+commit = "bc043b2780ea5bd58ddf9fc7b2dd6b2dc47fde8b"   # 02/01/2027, version 2026.1.13-2
 spec   = "abpm.spec"
 mode   = "git-archive"
 

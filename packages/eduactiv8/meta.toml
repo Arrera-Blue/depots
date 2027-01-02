@@ -1,0 +1,10 @@
+# eduActiv8, activités éducatives (noarch)
+
+[source]
+git    = "https://github.com/Arrera-Blue/eduActiv8.git"
+commit = "f4b18595bc7becf371cbcb4a2b373cce9219d385"   # 02/01/2027, version 4.25.10-4
+spec   = "eduactiv8.spec"
+mode   = "git-archive"
+
+[affichage]
+categorie = "education"

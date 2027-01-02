@@ -1,0 +1,10 @@
+# Réglages GNOME des éditions Home, Education et Enterprise (noarch)
+
+[source]
+git    = "https://github.com/Arrera-Blue/arrera-gnome-config.git"
+commit = "f6308f815119890a6baa12e987d2786da85138e7"   # 02/01/2027, version 2026.beta.1-12
+spec   = "arrera-gnome-config.spec"
+mode   = "git-archive"
+
+[affichage]
+categorie = ""

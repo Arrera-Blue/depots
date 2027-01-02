@@ -91,8 +91,29 @@ sudo rm /etc/yum.repos.d/arrera-testing.repo
 
 Les paquets déjà installés restent en place ; retirez-les avec `sudo dnf remove <paquet>`.
 
-Plus tard, un paquet `arrera-release` installera automatiquement la configuration du dépôt
-et sa clé.
+### Paquet `arrera-repos`
+
+Le paquet `arrera-repos` (`packages/arrera-repos/`) remplacera ces commandes. Il installe :
+
+| Fichier | Rôle |
+|---|---|
+| `/etc/yum.repos.d/arrera.repo` | dépôts `arrera-blue` (stable, actif), `arrera-testing`, `arrera-debug` et `arrera-testing-debug` (désactivés), tous avec `gpgcheck=1` et `repo_gpgcheck=1` |
+| `/etc/pki/rpm-gpg/RPM-GPG-KEY-arrera` | clé publique `AB5BF52C18EE93762B71AF7F3D4EE448E3256DB6` |
+| `/usr/share/dnf5/vendors.d/50-arrera.conf` | règle DNF5 : un paquet des COPR Arrera (fournisseur `Fedora Copr - user arrera-software`) peut être remplacé par celui du dépôt (fournisseur `arrera`), pas l'inverse. Nécessaire à partir de Fedora 46, qui bloque par défaut les changements de fournisseur. |
+
+- L'identifiant `arrera-blue` est protégé par `abpm`, qui refuse de désactiver un dépôt
+  dont l'identifiant contient `arrera-blue`. Les autres restent libres d'être activés et
+  désactivés.
+- Si vous avez créé `/etc/yum.repos.d/arrera-testing.repo` à la main, supprimez-le après
+  l'installation du paquet : il définit le même identifiant `arrera-testing`.
+- **Avant de livrer ce paquet**, le canal stable doit exister, même vide. Sinon, dnf
+  refuse de travailler, car le dépôt `arrera-blue` est actif mais introuvable. Sur le
+  serveur, compte `signer` :
+
+  ```bash
+  repo-meta.sh stable 44 --init
+  curl -sI https://repos.arrera-software.fr/stable/44/x86_64/repodata/repomd.xml   # 200 attendu
+  ```
 
 ## Paquets disponibles
 
@@ -102,6 +123,7 @@ La liste à jour, avec les versions de testing et de stable, est sur
 | Paquet | Description | Type |
 |---|---|---|
 | `abpm` | Arrera Blue Package Manager (basé sur libdnf5) | natif |
+| `arrera-repos` | Configuration du dépôt (`.repo`, clé, règle de fournisseur) | noarch |
 | `blue-hub` | Blue Hub | natif |
 | `arrera-wallpapers` | Fonds d'écran d'Arrera Blue | noarch |
 
@@ -137,7 +159,8 @@ signature (la clé ne quitte jamais le serveur) → testing → stable (après t
 | `packages/<nom>/meta.toml` | description d'un paquet (source et commit à compiler) |
 | `scripts/build-package.sh` | compilation (serveur et GitHub Actions) |
 | `scripts/sign-publish.sh` | signature et publication dans `testing` |
-| `scripts/repo-meta.sh` | métadonnées signées, publiées de façon atomique |
+| `scripts/repo-meta.sh` | métadonnées signées, publiées de façon atomique (`--init` : canal vide) |
+| `packages/arrera-repos/` | `.spec` et fichiers du paquet `arrera-repos` (le seul paquet dont les sources sont ici) |
 | `scripts/arrera-ops` | file d'attente, suivi de Git, publication, promotion, page web, conservation, alertes |
 | `scripts/deploy.sh` | déploiement sur le serveur |
 | `cli/arrera-repo` | outil du responsable (macOS et Linux) |
@@ -147,6 +170,7 @@ signature (la clé ne quitte jamais le serveur) → testing → stable (après t
 | `docs/cle-gpg.md` | création et gestion de la clé de signature |
 | `docs/compilation-arm-github.md` | fonctionnement et sécurité de la compilation ARM sur GitHub |
 | `docs/durees-compilation.md` | durées de compilation mesurées |
+| `docs/tests-migration.md`, `scripts/test-migration-vm.sh` | test en VM de la migration depuis COPR, règles de Fedora 46 simulées |
 
 ## Ajouter ou mettre à jour un paquet
 
@@ -165,6 +189,26 @@ signature (la clé ne quitte jamais le serveur) → testing → stable (après t
    [affichage]
    categorie = ""          # ou "education"
    ```
+
+   Options de `[source]`, toutes facultatives :
+
+   | Option | Usage |
+   |---|---|
+   | `archive = "<nom>"` | Nom de l'archive `Source0` (`<nom>-<version>.tar.gz`) quand ce n'est pas le `Name` du `.spec`. Exemple : les 4 `.spec` d'`arrera-branding` partagent l'archive `arrera-branding`. |
+   | `subprojects = ["<dossier>", …]` | Dossiers ajoutés à l'archive : sous-module Git ou wrap Meson `wrap-git`. Chacun doit être figé par l'empreinte d'un commit (`revision` à 40 caractères dans le wrap) et venir d'une adresse HTTPS. Exemple : `["subprojects/gvc", "subprojects/libgxdp"]` pour les control-center. |
+
+   Pour compiler un autre commit sur une version de Fedora, ajoutez une table
+   `[source.f<version>]`, qui ne contient que `commit`. Les autres versions gardent le
+   `commit` de `[source]` :
+
+   ```toml
+   [source.f46]
+   commit = "<commit pour Fedora 46>"
+   ```
+
+   Seul un changement du commit lance une compilation, et seulement pour les versions
+   concernées : changer `[source.f46]` ne recompile rien pour Fedora 44. Modifier
+   seulement `[affichage]` ne recompile rien.
 
 3. Ouvrez une pull request. Une fois fusionnée dans `main`, le serveur compile le
    paquet et le publie dans `testing`, en 5 minutes au plus et sans autre action.
